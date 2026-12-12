@@ -1,6 +1,7 @@
 // @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
 // the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
-// the apply form moved to ./form.ts, and allocation-free hot paths / frame pacing for smoother scrolling.
+// the apply form moved to its own page (/apply), allocation-free hot paths, and quality tiers + a frame pacer
+// that hold 60 fps on weaker GPUs (see "quality").
 import * as THREE from 'three';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -35,8 +36,14 @@ const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 
 /* ------------------------------------------------------------------ renderer */
 const canvas = document.getElementById('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MOBILE, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75));
+// no MSAA on the canvas: the scene is drawn into the composer's targets, so canvas multisampling only cost bandwidth
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+// render scale: the design's sharpness on strong GPUs; lowered by the boot benchmark and the frame pacer when a
+// GPU cannot hold 60 fps (see "quality" below)
+const MAX_SCALE = Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75);
+const MIN_SCALE = 0.45;
+let renderScale = MAX_SCALE;
+renderer.setPixelRatio(renderScale);
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.95;
@@ -63,7 +70,11 @@ const lensPass = new ShaderPass({
     void main(){
       vec2 c = vUv - 0.5; float r2 = dot(c, c);
       vec2 off = c * r2 * 0.006;
+      #ifdef NO_FRINGE
+      vec3 col = texture2D(tDiffuse, vUv).rgb;
+      #else
       vec3 col = vec3(texture2D(tDiffuse, vUv + off).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - off).b);
+      #endif
       float vig = smoothstep(0.85, 0.18, length(c * vec2(1.0, 1.25)));
       col *= mix(0.58, 1.0, vig);
       float lum = dot(col, vec3(0.299, 0.587, 0.114));
@@ -316,7 +327,7 @@ function updateStreaks() {
 let wet = null;
 if (!MOBILE) {
   wet = new Reflector(new THREE.PlaneGeometry(520, 520), {
-    textureWidth: Math.round(innerWidth * 0.5), textureHeight: Math.round(innerHeight * 0.5), clipBias: 0.003, multisample: 0,
+    textureWidth: Math.round(innerWidth * 0.5 * Math.min(1, renderScale)), textureHeight: Math.round(innerHeight * 0.5 * Math.min(1, renderScale)), clipBias: 0.003, multisample: 0,
     shader: {
       uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null },
         tWet: { value: asphaltRough }, tNrm: { value: PBR.asphalt.normalMap }, uStrength: { value: 0.75 }, uCam: { value: V3() } },
@@ -788,6 +799,26 @@ function forkCycle(t, from, to, loaded) {
 /* ------------------------------------------------------------------ assemble the world once assets load */
 let rig = null, traffic = [], forks = {}, pallets = [], cargoInst = null, headCones = [], spot = [];
 const world = { ready: false };
+// background props that the lower quality tiers simplify (parked + oncoming rigs, rack pallets)
+const lod = { tractors: [], trailers: [], racks: [], mats: new Map(), swap: new Map() };
+// background rigs on tiers 0–1: the same tractor simplified to a quarter of its triangles (tractor-lod.glb, made
+// with gltf-transform simplify; its textures are 8 px placeholders, the full model's materials are used instead)
+const dynName = (o) => { for (let a = o.parent; a; a = a.parent) if (NAME_DYNAMIC.test(a.name)) return a.name; return ''; };
+async function useLodTractors() {
+  const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
+  const gltf = await new GLTFLoader().setDRACOLoader(draco).loadAsync(ASSETS + 'tractor-lod.glb');
+  draco.dispose();
+  const t = gltf.scene.getObjectByName('Tractor'); t.removeFromParent(); t.position.set(0, 0, 0);
+  t.traverse((m) => { if (m.isMesh && lod.mats.has(m.material.name)) m.material = lod.mats.get(m.material.name); });
+  bake(t);
+  const geo = new Map();
+  t.traverse((m) => m.isMesh && geo.set(dynName(m) + '|' + m.material.uuid, m.geometry));
+  for (const tr of lod.tractors) tr.traverse((m) => {
+    if (!m.isMesh) return;
+    const g = geo.get(dynName(m) + '|' + (lod.swap.get(m.material) || m.material).uuid);
+    if (g) m.geometry = g;
+  });
+}
 
 function cone(len = 26, rad = 4.2) {
   const g = new THREE.ConeGeometry(rad, len, 28, 1, true);
@@ -808,6 +839,7 @@ function assemble(gltf, tractorGltf, imgs) {
   const root = gltf.scene;
   const tractor = tractorGltf.scene.getObjectByName('Tractor'), trailer = root.getObjectByName('Trailer');
   const forklift = root.getObjectByName('Forklift'), pallet = root.getObjectByName('Pallet');
+  tractorGltf.scene.traverse((m) => m.isMesh && lod.mats.set(m.material.name, m.material));
   for (const o of [tractor, trailer, forklift, pallet]) { o.removeFromParent(); o.position.set(0, 0, 0); bake(o); }
 
   // contact shadows: soft dark footprints so the rigs sit on the asphalt instead of floating (cloned with every copy)
@@ -835,7 +867,7 @@ function assemble(gltf, tractorGltf, imgs) {
   // racks inside both warehouses
   for (const key of ['A', 'B']) {
     const slots = docks[key].rackSlots;
-    pMeshes.forEach((pm) => { const im = new THREE.InstancedMesh(pm.geometry, pm.material, slots.length); slots.forEach((sl, i) => im.setMatrixAt(i, new THREE.Matrix4().compose(sl, new THREE.Quaternion().setFromAxisAngle(V3(0, 1, 0), Math.PI / 2), V3(1, 1, 1)))); docks[key].group.add(im); });
+    pMeshes.forEach((pm) => { const im = new THREE.InstancedMesh(pm.geometry, pm.material, slots.length); slots.forEach((sl, i) => im.setMatrixAt(i, new THREE.Matrix4().compose(sl, new THREE.Quaternion().setFromAxisAngle(V3(0, 1, 0), Math.PI / 2), V3(1, 1, 1)))); docks[key].group.add(im); lod.racks.push(im); });
   }
   // the three pallets the forklifts move
   for (let i = 0; i < 3; i++) { const p = pallet.clone(); scene.add(p); pallets.push(p); }
@@ -851,19 +883,20 @@ function assemble(gltf, tractorGltf, imgs) {
   // parked rigs sit with their lights off (only the amber markers stay lit)
   const lampsOff = new THREE.MeshStandardMaterial({ color: 0x9aa0a8, metalness: 0.6, roughness: 0.15 });
   const tailOff = new THREE.MeshStandardMaterial({ color: 0x5a0c0e, roughness: 0.3 });
+  lod.swap.set(lampsOff, MAT.headlight); lod.swap.set(tailOff, MAT.tail_red);
   const parked = [[64, -24.8], [60, -38.6], [68, -43.2], [62, -52.4]];
   for (const [x, z] of parked) {
     const tr = tractor.clone(), tl = trailer.clone();
     tr.position.set(x - KP, TRACTOR_Y, z); tr.rotation.y = Math.PI; tl.position.set(x, 0, z); tl.rotation.y = Math.PI;
     for (const o of [tr, tl]) o.traverse((m) => { if (m.material === MAT.headlight) m.material = lampsOff; else if (m.material === MAT.tail_red) m.material = tailOff; });
-    scene.add(tr, tl);
+    scene.add(tr, tl); lod.tractors.push(tr); lod.trailers.push(tl);
   }
   for (const dx of [0, DX]) for (const k of [2, 3, 4]) {
-    const tl = trailer.clone(); tl.position.set(-176 + dx + k * 8, 0, -46.8); tl.rotation.y = -Math.PI / 2; scene.add(tl);
+    const tl = trailer.clone(); tl.position.set(-176 + dx + k * 8, 0, -46.8); tl.rotation.y = -Math.PI / 2; scene.add(tl); lod.trailers.push(tl);
   }
   for (let i = 0; i < 2; i++) {
     const tr = tractor.clone(), tl = trailer.clone(); scene.add(tr, tl);
-    traffic.push({ tr, tl, off: i * 1300 });
+    traffic.push({ tr, tl, off: i * 1300 }); lod.tractors.push(tr); lod.trailers.push(tl);
   }
 
   // hero truck only: real headlight spots + soft volumetric cones + cab glow (added after cloning so copies stay cheap)
@@ -881,6 +914,23 @@ let pStory = 0, pTarget = 0, intro = { t: REDUCED ? 1 : 0, active: false };
 const camPos = V3(), camLook = V3(), mouse = { x: 0, y: 0, tx: 0, ty: 0 };
 let firstFrame = true, lastShot = null;
 
+const night = (p) => sstep(0.54, 0.562, p) * (1 - sstep(0.62, 0.643, p));
+let lightState = '';
+function setLightState(dock, cab) {
+  const key = (dock ? 'd' : '') + (cab ? 'c' : '');
+  if (key === lightState) return;
+  lightState = key;
+  dockLights[0].visible = dockSpot.visible = dock;
+  dockLights[1].visible = dock && tier > 0;
+  world.cabGlow.visible = cab;
+}
+// compile the shader variants of every light state up front
+async function precompileLightStates() {
+  const compile = () => renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+  const keep = lightState;
+  for (const [d, c] of [[true, false], [false, true], [false, false]]) { setLightState(d, c); await compile(); }
+  lightState = ''; setLightState(keep.includes('d'), keep.includes('c'));
+}
 function update(dt, time) {
   if (!world.ready) return;
   // story progress, smoothed
@@ -948,13 +998,16 @@ function update(dt, time) {
   dockLights[0].position.set(dockX, 9, -70); dockLights[1].position.set(dockX + 6, 8, -86);
   dockLights.forEach((l, i) => (l.intensity = inA || inB ? (i ? 150 : 250) : 0));
   dockSpot.position.set(dockX + 2, 6.3, -61); dockSpot.target.position.set(dockX, 0, -48); dockSpot.intensity = inA || inB ? 650 : 0;
+  // a light at zero intensity still costs every pixel: the dock lights only exist while a dock is on screen
+  // (the shader variants for both states are compiled during the loader, so switching does not stutter)
+  setLightState(inA || inB, night(p) > 0.001 && !(inA || inB));
   assignLampLights(camera.position.clone().lerp(focus, 0.6));
   moon.position.copy(focus).add(V3(-30, 60, 24)); moon.target.position.copy(focus);
 
   // 24/7 chapter: warm cab glow + soft pulse in the glass
-  const night = sstep(0.54, 0.562, p) * (1 - sstep(0.62, 0.643, p));
-  world.cabGlow.intensity = night * 18 * (0.75 + 0.25 * Math.sin(time * 5));
-  MAT.glass.emissive.setRGB(0.25 * night, 0.11 * night, 0.03 * night);
+  const nt = night(p);
+  world.cabGlow.intensity = nt * 18 * (0.75 + 0.25 * Math.sin(time * 5));
+  MAT.glass.emissive.setRGB(0.25 * nt, 0.11 * nt, 0.03 * nt);
   // hazards blink once when the intro truck stops
   const blink = intro.blink > 0 ? (Math.sin(time * 14) > 0 ? 1.6 : 0.4) : 1;
   MAT.marker_amber.emissiveIntensity = 9 * blink;
@@ -1010,25 +1063,111 @@ let raf = 0;
 // once the solid sections (positions, FAQ, form, footer) cover the scene, it only shows through a 95% scrim:
 // render it at half rate there, so scrolling and typing in the form stay smooth on weaker machines
 let covered = false, skipFrame = false;
-// frame pacing: when the GPU cannot hold ~45 fps at this resolution, draw fewer pixels (never below 1×)
-let frameEma = 1 / 60, slowFor = 0, warmup = 2;
-function pace(raw) {
+/* ------------------------------------------------------------------ quality
+   The full design needs a strong GPU (an integrated Intel GPU draws it at ~10–20 fps in 1080p). While the loader
+   is up, a short benchmark picks the tier and render scale that fit a 60 fps frame; afterwards the pacer keeps
+   adjusting the scale. Tier 2 = the design as made; 1 = without the wet-asphalt mirror (a second scene render), with
+   simplified background rigs (no cab interiors, no cargo in closed trailers); 0 = also two lamp lights instead of four, cheaper shadows updated at 30 Hz,
+   and simple boxes for the rack pallets in the warehouses. */
+const FRAME_BUDGET = 13.5; // ms of GPU time per frame, the rest of 16.7 ms is left to the page itself
+let tier = 2, scaleCap = MAX_SCALE, frameNo = 0;
+const gl = renderer.getContext(), _px = new Uint8Array(4);
+function setScale(s) {
+  renderScale = s;
+  renderer.setPixelRatio(s); composer.setPixelRatio(s);
+  if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, s)), Math.round(innerHeight * 0.5 * Math.min(1, s)));
+}
+function allMaterials(fn) { scene.traverse((o) => o.material && (Array.isArray(o.material) ? o.material : [o.material]).forEach(fn)); }
+function setTier(t) {
+  tier = t;
+  if (t <= 1) {
+    if (wet) { scene.remove(wet); wet.dispose(); wet = null; streaks.material.opacity = 0.55; }
+    // background rigs: the cab interior is invisible behind the tinted glass; parked/oncoming trailers are closed
+    for (const tr of lod.tractors) tr.traverse((m) => { if (m.isMesh && m.material?.name === 'interior') m.visible = false; });
+    for (const tl of lod.trailers) tl.traverse((m) => { if (m.isInstancedMesh) m.visible = false; });
+  }
+  if (t === 0) {
+    lightPool.slice(2).forEach((l) => (l.visible = false));
+    dockLights[1].visible = false;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    moon.shadow.mapSize.set(1024, 1024); moon.shadow.map?.dispose(); moon.shadow.map = null;
+    renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true;
+    for (const im of lod.racks) {
+      const g = im.geometry; if ((g.index ? g.index.count : g.attributes.position.count) / 3 <= 12) continue;
+      g.computeBoundingBox(); const b = g.boundingBox, size = b.getSize(V3()), c = b.getCenter(V3());
+      im.geometry = new THREE.BoxGeometry(size.x, size.y, size.z).translate(c.x, c.y, c.z);
+    }
+    allMaterials((m) => (m.needsUpdate = true));
+    lensPass.material.defines.NO_FRINGE = ''; lensPass.material.needsUpdate = true; // one texture read, not three
+    document.documentElement.classList.add('lowfx');
+  }
+}
+// average GPU time of one finished frame over two representative shots (yard, highway)
+function gpuMs() {
+  const sp = pStory, st = pTarget, sf = firstFrame;
+  let total = 0;
+  for (const p of [0.02, 0.5]) {
+    pTarget = pStory = p; firstFrame = true; update(0.016, 1);
+    composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px); // first use: uploads, caches
+    if (tier === 0) renderer.shadowMap.needsUpdate = true; // one shadow refresh per two frames, as at runtime
+    const t0 = performance.now();
+    composer.render(); composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px);
+    total += (performance.now() - t0) / 2;
+  }
+  pStory = sp; pTarget = st; firstFrame = sf;
+  return total / 2;
+}
+// the largest render scale whose frame fits the budget, from two timings (time ≈ fixed + per-pixel · scale²)
+function fitScale() {
+  setScale(MAX_SCALE);
+  const hi = gpuMs();
+  if (hi <= FRAME_BUDGET || MAX_SCALE <= 0.6) return MAX_SCALE;
+  const lo = 0.5; setScale(lo);
+  const t = gpuMs();
+  const perPx = Math.max(0.001, (hi - t) / (MAX_SCALE * MAX_SCALE - lo * lo)), fixed = t - perPx * lo * lo;
+  return Math.sqrt(Math.max(0, FRAME_BUDGET - fixed) / perPx);
+}
+async function lowerTier() {
+  if (tier === 2) await useLodTractors().catch((e) => console.warn('LOD tractor not loaded', e));
+  setTier(tier - 1);
+}
+async function pickQuality() {
+  if (DEBUG && new URLSearchParams(location.search).has('full')) return;
+  if (MOBILE) await lowerTier();
+  for (;;) {
+    // the fit is a model: check the scale it picks with a real timing before settling on this tier
+    const s = clamp(fitScale(), MIN_SCALE, MAX_SCALE);
+    setScale(s);
+    const fits = gpuMs() <= FRAME_BUDGET * 1.1;
+    if (tier === 0 || (fits && s >= Math.min(1, MAX_SCALE))) { scaleCap = s; return; }
+    await lowerTier();
+    await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+  }
+}
+// runtime pacing: if frames run slower than ~52 fps for a moment, draw fewer pixels; after a few seconds of
+// smooth frames, go back up (never above what the benchmark found)
+let frameEma = 1 / 60, slowFor = 0, fastFor = 0, warmup = 2, lastRaise = -10;
+function pace(raw, time) {
   if (covered || raw > 0.25) return;
   if (warmup > 0) { warmup -= raw; return; }
-  frameEma += (raw - frameEma) * 0.05;
-  slowFor = frameEma > 1 / 45 ? slowFor + raw : 0;
-  const pr = renderer.getPixelRatio();
-  if (slowFor > 1.5 && pr > 1) {
-    const next = Math.max(1, pr - 0.25);
-    renderer.setPixelRatio(next); composer.setPixelRatio(next);
-    slowFor = 0; frameEma = 1 / 60; warmup = 1;
+  frameEma += (raw - frameEma) * 0.1;
+  if (frameEma > 1 / 52) { slowFor += raw; fastFor = 0; } else { fastFor += raw; slowFor = 0; }
+  if (slowFor > 0.5 && renderScale > MIN_SCALE) {
+    if (time - lastRaise < 3) scaleCap = renderScale / 1.1; // the last step up was one too many
+    setScale(Math.max(MIN_SCALE, renderScale * 0.85));
+    slowFor = 0; frameEma = 1 / 60; warmup = 0.3;
+  } else if (fastFor > 4 && renderScale < scaleCap - 0.01) {
+    setScale(Math.min(scaleCap, renderScale * 1.1));
+    fastFor = 0; lastRaise = time; warmup = 0.3;
   }
 }
 function frame() {
   raf = requestAnimationFrame(frame);
   if (covered && (skipFrame = !skipFrame)) return;
   const raw = clock.getDelta();
-  pace(raw);
+  pace(raw, clock.elapsedTime);
+  // tier 0 refreshes the shadow map every other frame
+  if (tier === 0) renderer.shadowMap.needsUpdate = (++frameNo & 1) === 0;
   const dt = Math.min(raw, 0.05);
   const time = clock.elapsedTime;
   if (intro.active && intro.t < 1) {
@@ -1043,7 +1182,7 @@ addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight);
   lensPass.uniforms.uRes.value.set(innerWidth, innerHeight);
-  if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5), Math.round(innerHeight * 0.5));
+  if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, renderScale)), Math.round(innerHeight * 0.5 * Math.min(1, renderScale)));
 });
 addEventListener('pointermove', (e) => { mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
 
@@ -1121,7 +1260,6 @@ function setupScroll() {
         .to(items, { opacity: 1, duration: 0.64 })
         .to(items, { y: -40, opacity: 0, stagger: 0.02, duration: 0.18, ease: 'power2.in' });
     });
-    gsap.from('.apply-copy > *, .form', { y: 50, opacity: 0, stagger: 0.08, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: '.apply', start: 'top 70%' } });
     // stat counters (94%, 300+, $2.20+ …)
     document.querySelectorAll('[data-count]').forEach((el) => {
       const to = parseFloat(el.dataset.count), dec = +(el.dataset.dec || 0), pre = el.dataset.prefix || '', suf = el.dataset.suffix || '';
@@ -1171,6 +1309,9 @@ async function run() {
   // compile every shader before the loader lifts (in parallel where the browser supports it), so the first
   // seconds of the intro do not stutter
   await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+  await pickQuality();
+  firstFrame = true; update(0.016, 0);
+  await precompileLightStates();
   composer.render();
   document.getElementById('loader').classList.add('done');
   introText();
@@ -1194,5 +1335,5 @@ if (DEBUG) window.__wf = {
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
   snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
-  get p() { return pStory; }, get dpr() { return renderer.getPixelRatio(); }, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
+  get p() { return pStory; }, get dpr() { return renderer.getPixelRatio(); }, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };

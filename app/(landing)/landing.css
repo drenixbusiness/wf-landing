@@ -199,6 +199,9 @@ main { position: relative; z-index: 2; }
 .footer a { text-decoration: none; }
 .footer a:hover { color: var(--amber); }
 .footer .fine { max-width: 1240px; margin: 24px auto 0; }
+.footer-base { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 32px; max-width: 1240px; margin: 24px auto 0; }
+.footer-base .fine { margin: 0; flex: 1 1 420px; }
+.footer-legal { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: var(--ink-2); }
 
 /* ------------------------------------------------ responsive */
 @media (max-width: 980px) {
@@ -235,6 +238,9 @@ main { position: relative; z-index: 2; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+/* lowest 3D quality tier (weak GPUs): no blur filters over the moving scene, they are re-rendered every frame */
+.lowfx .panel > * { filter: none !important; }
+.lowfx .ghost { backdrop-filter: none; background: rgba(3,10,31,.6); }
 
 /* Cycles (pre-rendered) edition: sits on top of style.css */
 
@@ -365,3 +371,10 @@ main { position: relative; z-index: 2; }
   .grain { animation: none; }
   .cycles .panel > * { transform: none; }
 }
+
+/* closing call to action (home page and content pages) */
+.site-cta { padding-bottom: clamp(90px, 14vh, 150px); text-align: center; }
+.site-cta .rule-title { justify-content: center; }
+.site-cta .rule-title::before { content: ""; flex: 1; max-width: 140px; height: 1px; background: linear-gradient(270deg, var(--flame), transparent); }
+.site-cta .statement { margin: 0 auto 18px; }
+.site-cta .lead { margin: 0 auto 30px; }

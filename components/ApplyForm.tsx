@@ -11,7 +11,7 @@ import { formatPhone, sendLead, validEmail, validPhone } from '@/lib/leads';
 // home state and an optional email, and carries the optional SMS opt-in (/apply is the registered opt-in page).
 
 const ROLES = [
-  { value: 'owner', title: 'Owner Operator', note: 'Your tractor · 88% of gross' },
+  { value: 'owner', title: 'Owner Operator', note: 'Your tractor · up to $4.00 per mile' },
   { value: 'company', title: 'Company Driver', note: 'Our equipment · up to $0.70 per mile' },
   { value: 'partner', title: 'Lease Partner', note: 'Lease onto our operation' },
 ];

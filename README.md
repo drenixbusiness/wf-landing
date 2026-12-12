@@ -20,35 +20,41 @@ app/
   (landing)/            Home  /  — own root layout, so the 3D scene is never loaded on the other pages
     layout.tsx          metadata, model preloads
     landing.css         the design: tokens, type, buttons, cards, forms, footer (also imported by (site))
-    page.tsx            markup: hero, scroll story chapters, positions, drivers, FAQ, apply wizard
+    page.tsx            markup: hero, scroll story chapters, positions, drivers, FAQ, closing call to action (the form is on /apply)
   (site)/               every other page, same design
     layout.tsx          backdrop, header, footer, smooth scroll + reveals
-    site.css            what only these pages need: page heroes, mobile menu, contact form, map, legal text
+    site.css            what only these pages need: page heroes, contact form, map, owner-operator calculator, legal text
     about/ services/ company-drivers/ owner-operators/ careers/ apply/ contact/ privacy/ terms/
   api/lead/route.ts     receives applications + contact messages
   sitemap.ts robots.ts
 components/
-  landing/LandingClient.tsx  starts the home page's apply wizard and (as a separate chunk) its 3D scene
-  site/SiteHeader.tsx   top bar + accessible mobile menu (focus trap, Esc, scroll lock)
+  landing/LandingClient.tsx  starts the home page's 3D scene (a separate chunk)
+  site/SiteHeader.tsx   top bar with the page nav + accessible mobile menu (focus trap, Esc, scroll lock), on every page incl. home; styles in site/header.css
   site/SiteFooter.tsx   footer links (used on the home page too)
   site/SiteBackdrop.tsx per-page still frame (landscape + portrait) behind the inner pages
   site/SiteEffects.tsx  Lenis smooth scroll, anchor scrolling, scroll reveals (re-runs per route)
+  site/OoCalculator.tsx owner-operator pay calculator (rate × miles, optional fuel: miles ÷ MPG × price)
   site/PageHero.tsx site/ClosingCta.tsx site/icons.tsx
   ApplyForm.tsx         3-step application (React state, ?role=owner|company|partner preselects)
   ContactForm.tsx       topic + message
   OfficeMap.tsx         MapLibre + CARTO office map (Contact), lazy-loaded when scrolled near
 lib/
   landing/scene.ts      home page scene (night yard → dock A → highway → dock B), scroll story, intro, Lenis
-  landing/form.ts       home page apply wizard → /api/lead
   site.ts               company facts (phone, email, USDOT/MC, address) and nav
   leads.ts              phone/email validation, consent wording, client submit helper
-public/assets/3d/       wildfire.glb, tractor.glb (Draco), night HDRI, PBR textures, Draco decoder, logos
+public/assets/3d/       wildfire.glb, tractor.glb + tractor-lod.glb (Draco), night HDRI, PBR textures, Draco decoder, logos
 public/assets/3d/frames/  inner-page backdrops (WebP, 1920×1080 + 1080×1920) and the OG image, rendered from the scene
 legacy-static/          the earlier plain-HTML version, kept for reference only
 ```
 
 Backdrops per page are mapped in `components/site/SiteBackdrop.tsx`. To render a new frame, open `/?debug` and call
 `__wf.snap(p)` (p = 0…1 along the scroll story), then save the canvas.
+
+**Frame rate.** While the loader is up, `scene.ts` times real frames on the visitor's GPU and picks a quality tier
+(2: full; 1: simplified tractors `tractor-lod.glb`, no wet-road reflection; 0: also fewer lights, cheaper shadows, box
+pallets) and the largest render scale that fits ~13.5 ms per frame. While scrolling, a pacer lowers the scale if frames
+slip under ~52 fps and raises it back after a few smooth seconds. `/?debug` exposes `__wf.tier`, `__wf.dpr`,
+`__wf.gpuMs()`; `/?debug&full` skips the tiers.
 
 ## Before launch
 
@@ -68,7 +74,7 @@ Backdrops per page are mapped in `components/site/SiteBackdrop.tsx`. To render a
 
 | Requirement | Where |
 | --- | --- |
-| Opt-in checkbox never pre-checked, optional, separate from Terms/Privacy. Only on `/apply` (the home page wizard and the contact form never opt in) | `components/ApplyForm.tsx`, recorded in `app/api/lead/route.ts` |
+| Opt-in checkbox never pre-checked, optional, separate from Terms/Privacy. Only on `/apply` (the contact form never opts in) | `components/ApplyForm.tsx`, recorded in `app/api/lead/route.ts` |
 | Disclosure: brand, message types, frequency, msg & data rates, HELP/STOP, links, "not a condition…" | same |
 | Privacy: mobile info / opt-in data not shared with third parties or affiliates for marketing | `/privacy` callout, §5, §6 |
 | SMS Terms: program, opt-in, frequency, rates, STOP/HELP, carrier disclaimer, samples, contact | `/terms#sms` |
@@ -79,4 +85,4 @@ If you change the consent wording, update both `components/ApplyForm.tsx` and `S
 
 ## Assets
 
-- 3D model "Volvo VNL 2025" by gelber (sketchfab.com/liebherr996litronic), CC BY 4.0, modified — credited in the footer and Terms §7.
+- 3D model "Volvo VNL 2025" by gelber (sketchfab.com/liebherr996litronic), CC BY 4.0, modified — credited in Terms §7.

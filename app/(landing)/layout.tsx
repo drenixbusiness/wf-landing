@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: 'Wildfire Express — Run the roads that pay like fire · OTR Dry Van · 48 States',
   description:
-    'Wildfire Express is hiring CDL-A drivers: owner operators at 88% of gross settled weekly, company drivers up to $0.70 per mile, and lease partners. OTR dry van across 48 states. Apply in 90 seconds.',
+    'Wildfire Express is hiring CDL-A drivers: owner operators at $2.08–$4.00 per mile settled weekly, company drivers up to $0.70 per mile, and lease partners. OTR dry van across 48 states. Apply in 90 seconds.',
   alternates: { canonical: '/' },
   icons: { icon: '/assets/3d/favicon.png', apple: '/assets/apple-touch-icon.png' },
   openGraph: {

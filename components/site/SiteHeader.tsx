@@ -5,10 +5,12 @@ import { usePathname } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { COMPANY, NAV } from '@/lib/site';
 import { Arrow } from '@/components/site/icons';
+import './header.css';
 
-// The home page's top bar (logo, nav, phone, "Apply in 90 sec") with the site's pages in the nav,
-// plus a full-screen menu below the nav breakpoint.
-export default function SiteHeader() {
+// The design's top bar (logo, nav, phone, "Apply in 90 sec") with the site's pages in the nav, plus a
+// full-screen menu below the nav breakpoint. Used on every page, the home page included (`home`: the bar
+// carries the id the home page's intro animation and scroll story look for).
+export default function SiteHeader({ home = false }: { home?: boolean }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const [solid, setSolid] = useState(false);
@@ -54,7 +56,7 @@ export default function SiteHeader() {
 
   return (
     <>
-      <header className={`topbar site-topbar${solid || open ? ' solid' : ''}`}>
+      <header className={`topbar site-topbar${solid || open ? ' solid' : ''}`} id={home ? 'topbar' : undefined}>
         {/* the home page has its own root layout: a plain link, so the browser loads it fresh */}
         <a href="/" className="brand" aria-label="Wildfire Express home">
           {/* eslint-disable-next-line @next/next/no-img-element */}
