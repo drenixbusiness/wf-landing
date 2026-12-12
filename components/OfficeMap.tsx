@@ -3,16 +3,17 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Map as MlMap, StyleSpecification, LayerSpecification } from 'maplibre-gl';
 import { COMPANY } from '@/lib/site';
+import { Arrow } from '@/components/site/icons';
 import 'maplibre-gl/dist/maplibre-gl.css';
 
-// CARTO "Dark Matter" vector basemap, recoloured to the site's ember palette.
+// CARTO "Dark Matter" vector basemap, recoloured to the design's night navy with amber highways.
 const STYLE_URL = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
 const CARTO_KEY = process.env.NEXT_PUBLIC_CARTO_KEY ?? '';
 
 const C = {
-  bg: '#0d0b09', land: '#110f0c', park: '#13110d', water: '#070605', building: '#17140f',
-  case: '#0d0b09', minor: '#2b241b', sec: '#4a3b25', pri: '#6e5530', major: '#b68235',
-  rail: '#2a2219', border: '#5a3b0a', label: '#a8956f', place: '#e3cfae', halo: '#0d0b09',
+  bg: '#020817', land: '#030a1f', park: '#04102a', water: '#01050f', building: '#0a1838',
+  case: '#020817', minor: '#13234a', sec: '#1e3463', pri: '#33507f', major: '#f78a3b',
+  rail: '#182a52', border: '#4a3a5a', label: '#8f9cba', place: '#f2f5fb', halo: '#020817',
 };
 
 function paint(l: LayerSpecification) {
@@ -112,12 +113,12 @@ export default function OfficeMap() {
         {failed && <p className="office-map__fallback">Map unavailable — {COMPANY.address}</p>}
       </div>
       <div className="office-card">
-        <p className="kicker">Yard &amp; HQ</p>
+        <p className="rule-title">Yard &amp; HQ</p>
         <b>{COMPANY.legalName}</b>
         <address>{COMPANY.street}<br />{COMPANY.city}</address>
         <div className="office-card__links">
-          <a className="btn btn--solid" href={directions} target="_blank" rel="noopener noreferrer">Get directions <span className="arr" aria-hidden="true">→</span></a>
-          <a className="text-link" href={`tel:${COMPANY.tel}`}>{COMPANY.phone}</a>
+          <a className="pill pill-sm" href={directions} target="_blank" rel="noopener noreferrer">Get directions <Arrow /></a>
+          <a className="textlink" href={`tel:${COMPANY.tel}`}>{COMPANY.phone}</a>
         </div>
       </div>
     </div>

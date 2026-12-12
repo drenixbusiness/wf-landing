@@ -31,7 +31,8 @@ export async function POST(req: Request) {
   const email = fields.email ?? '';
   const errors: string[] = [];
   if (kind === 'application') {
-    for (const f of ['role', 'cdl_a', 'experience', 'home_state', 'first_name']) if (!fields[f]) errors.push(`${f} is required`);
+    // home_state is asked on /apply only; the home page wizard does not ask it
+    for (const f of ['role', 'cdl_a', 'experience', 'first_name']) if (!fields[f]) errors.push(`${f} is required`);
     if (!validPhone(phone)) errors.push('phone is invalid');
   } else {
     if (!fields.name) errors.push('name is required');

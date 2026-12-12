@@ -14,7 +14,7 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
-        // 3D model, map data and posters never change between deploys without a rename
+        // 3D models, textures and backdrop frames never change between deploys without a rename
         source: '/assets/:file*',
         headers: [{ key: 'Cache-Control', value: 'public, max-age=604800, stale-while-revalidate=86400' }],
       },

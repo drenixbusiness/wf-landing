@@ -76,7 +76,7 @@ export default function Select({ id, value, options, placeholder, invalid, onCha
         id={id}
         type="button"
         role="combobox"
-        className="apply-input select__btn"
+        className="select__btn"
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listId}
@@ -88,7 +88,7 @@ export default function Select({ id, value, options, placeholder, invalid, onCha
         <span className={value ? undefined : 'select__ph'}>{value || placeholder}</span>
       </button>
       {open && (
-        <ul ref={list} id={listId} role="listbox" className="select__list" aria-labelledby={id} tabIndex={-1}>
+        <ul ref={list} id={listId} role="listbox" className="select__list" aria-labelledby={id} tabIndex={-1} data-lenis-prevent="">
           {options.map((o, i) => (
             <li
               key={o}

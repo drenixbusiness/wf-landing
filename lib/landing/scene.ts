@@ -1,0 +1,1198 @@
+// @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
+// the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
+// the apply form moved to ./form.ts, and allocation-free hot paths / frame pacing for smoother scrolling.
+import * as THREE from 'three';
+import { gsap } from 'gsap';
+import { ScrollTrigger } from 'gsap/ScrollTrigger';
+import Lenis from 'lenis';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* =====================================================================
+   Wildfire Express — night yard → dock A (loading) → highway → dock B
+   (unloading) → horizon. One scroll value drives every moving part.
+   ===================================================================== */
+
+const MOBILE = matchMedia('(max-width: 720px)').matches || matchMedia('(pointer: coarse)').matches;
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const DEBUG = new URLSearchParams(location.search).has('debug');
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const inOut = (t) => -(Math.cos(Math.PI * clamp(t, 0, 1)) - 1) / 2;
+const outCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const inQuad = (t) => clamp(t, 0, 1) ** 2;
+const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+
+/* ------------------------------------------------------------------ renderer */
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MOBILE, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75));
+renderer.setSize(innerWidth, innerHeight, false);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.95;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x070e22, 0.0036);
+const camera = new THREE.PerspectiveCamera(MOBILE ? 50 : 36, innerWidth / innerHeight, 0.1, 4000);
+camera.position.set(150, 24, 26);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+// bloom only on real light sources (HDR values well above white), not on lit paint or concrete
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.27, 0.32, 1.6);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+// camera finish, in display space: soft vignette, a hint of lens fringing at the edges, fine film grain
+const lensPass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(innerWidth, innerHeight) } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
+    void main(){
+      vec2 c = vUv - 0.5; float r2 = dot(c, c);
+      vec2 off = c * r2 * 0.006;
+      vec3 col = vec3(texture2D(tDiffuse, vUv + off).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - off).b);
+      float vig = smoothstep(0.85, 0.18, length(c * vec2(1.0, 1.25)));
+      col *= mix(0.58, 1.0, vig);
+      float lum = dot(col, vec3(0.299, 0.587, 0.114));
+      float n = hash(floor(vUv * uRes) + fract(uTime) * 91.7) - 0.5;
+      col += n * mix(0.055, 0.018, lum);
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+});
+composer.addPass(lensPass);
+
+/* ------------------------------------------------------------------ sky + env */
+const skyFrag = `
+varying vec3 vDir; uniform vec3 uWest; uniform float uGlow;
+void main(){
+  vec3 d = normalize(vDir); float h = d.y;
+  vec3 zen = vec3(0.004,0.010,0.034), mid = vec3(0.012,0.030,0.090), hor = vec3(0.050,0.085,0.180);
+  vec3 c = mix(hor, mid, smoothstep(0.0, 0.16, h));
+  c = mix(c, zen, smoothstep(0.16, 0.75, h));
+  float w = max(dot(normalize(vec3(d.x, 0.0, d.z) + 1e-5), uWest), 0.0);
+  float hp = max(h, 0.0);
+  c += vec3(1.0, 0.36, 0.10) * pow(w, 6.0) * exp(-hp * 10.0) * 0.55 * uGlow;
+  c += vec3(0.9, 0.45, 0.22) * pow(w, 2.0) * exp(-hp * 26.0) * 0.16 * uGlow;
+  if (h < 0.0) c = mix(c, vec3(0.008, 0.012, 0.028), smoothstep(0.0, -0.04, h));
+  gl_FragColor = vec4(c, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+const skyVert = `varying vec3 vDir; void main(){ vDir = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }`;
+function makeSky(radius, glow = 1) {
+  const m = new THREE.ShaderMaterial({
+    vertexShader: skyVert, fragmentShader: skyFrag, side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { uWest: { value: V3(-1, 0, 0.12).normalize() }, uGlow: { value: glow } },
+  });
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 48, 24), m);
+  mesh.renderOrder = -10; mesh.frustumCulled = false;
+  return mesh;
+}
+const sky = makeSky(3000);
+scene.add(sky);
+
+function buildEnvironment() {
+  const env = new THREE.Scene();
+  env.add(makeSky(80, 1.6));
+  const hot = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.0, 0.55, 0.22).multiplyScalar(9) });
+  const cool = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.7, 0.8, 1.0).multiplyScalar(3) });
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2, el = 0.25 + (i % 3) * 0.12;
+    const s = new THREE.Mesh(new THREE.SphereGeometry(1.2 + (i % 2), 12, 8), i % 4 === 0 ? cool : hot);
+    s.position.set(Math.cos(a) * 40 * Math.cos(el), 40 * Math.sin(el), Math.sin(a) * 40 * Math.cos(el));
+    env.add(s);
+  }
+  const strip = new THREE.Mesh(new THREE.PlaneGeometry(60, 4), cool);
+  strip.position.set(0, 38, 0); strip.rotation.x = Math.PI / 2; env.add(strip);
+  const pm = new THREE.PMREMGenerator(renderer);
+  const tex = pm.fromScene(env, 0.02).texture;
+  pm.dispose();
+  return tex;
+}
+scene.environment = buildEnvironment();
+scene.environmentIntensity = 0.55;
+// real night environment for reflections (Poly Haven "Rooftop Night", CC0): a rooftop car park under sodium lamps.
+// The sky shader stays as the visible background; the HDRI only feeds paint, chrome, glass and wet asphalt.
+const ASSETS = '/assets/3d/';
+const envReady = new RGBELoader().loadAsync(ASSETS + 'env/rooftop_night_1k.hdr').then((hdr) => {
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromEquirectangular(hdr).texture;
+  scene.environmentIntensity = 0.35;
+  scene.environmentRotation.set(0, 1.9, 0);
+  hdr.dispose(); pm.dispose();
+}).catch((e) => console.warn('HDRI not loaded, keeping the procedural environment', e));
+
+/* ------------------------------------------------------------------ canvas textures */
+function canvasTex(w, h, draw, { repeat = [1, 1], srgb = true, flipY = true } = {}) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat[0], repeat[1]);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  t.flipY = flipY;
+  return t;
+}
+function rand(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+
+const asphaltRough = canvasTex(512, 512, (g, w, h) => {
+  g.fillStyle = 'rgb(0,205,0)'; g.fillRect(0, 0, w, h);
+  const r = rand(11);
+  for (let i = 0; i < 40; i++) {
+    const x = r() * w, y = r() * h, rad = 18 + r() * 70;
+    const gr = g.createRadialGradient(x, y, 0, x, y, rad);
+    gr.addColorStop(0, 'rgba(0,80,0,0.9)'); gr.addColorStop(1, 'rgba(0,205,0,0)');
+    g.fillStyle = gr; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+}, { repeat: [220, 220], srgb: false });
+const glowTex = canvasTex(256, 256, (g, w) => {
+  const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.25, 'rgba(255,255,255,.45)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+}, { srgb: false });
+const streakTex = canvasTex(64, 512, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(0.08, 'rgba(255,255,255,1)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  const side = g.createLinearGradient(0, 0, w, 0);
+  side.addColorStop(0, 'rgba(0,0,0,1)'); side.addColorStop(0.5, 'rgba(0,0,0,0)'); side.addColorStop(1, 'rgba(0,0,0,1)');
+  g.globalCompositeOperation = 'destination-out'; g.fillStyle = side; g.fillRect(0, 0, w, h);
+}, { srgb: false });
+const doorTex = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = '#b9c0cb'; g.fillRect(0, 0, w, h);
+  for (let y = 0; y < h; y += 22) { g.fillStyle = 'rgba(0,0,0,.22)'; g.fillRect(0, y, w, 3); g.fillStyle = 'rgba(255,255,255,.25)'; g.fillRect(0, y + 4, w, 2); }
+});
+
+/* ------------------------------------------------------------------ scanned PBR sets (ambientCG, CC0) */
+const texReady = [];
+const texLoader = new THREE.TextureLoader();
+function tex(url, srgb) {
+  let done;
+  texReady.push(new Promise((res) => { done = res; setTimeout(res, 15000); }));
+  const t = texLoader.load(url, () => done(), undefined, () => done());
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const PBR = {};
+for (const k of ['steel', 'concrete', 'asphalt']) {
+  PBR[k] = { map: tex(`${ASSETS}tex/${k}_color.webp`, true), normalMap: tex(`${ASSETS}tex/${k}_normal.webp`), orm: tex(`${ASSETS}tex/${k}_orm.webp`) };
+}
+// orm = R: ambient occlusion, G: roughness, B: metalness
+const pbrMat = (k, opts = {}) => new THREE.MeshStandardMaterial({
+  map: PBR[k].map, normalMap: PBR[k].normalMap, aoMap: PBR[k].orm, roughnessMap: PBR[k].orm, metalnessMap: PBR[k].orm, ...opts,
+});
+// box-projected UVs in metres, so every wall/slab gets the same texel density regardless of its size
+function worldUV(geo, ox, oy, oz, tile) {
+  const p = geo.attributes.position, n = geo.attributes.normal, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i) + ox, y = p.getY(i) + oy, z = p.getZ(i) + oz;
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i)), az = Math.abs(n.getZ(i));
+    if (ay >= ax && ay >= az) uv.setXY(i, x / tile, z / tile);
+    else if (ax >= az) uv.setXY(i, z / tile, y / tile);
+    else uv.setXY(i, x / tile, y / tile);
+  }
+  uv.needsUpdate = true;
+}
+// ground planes: fine asphalt grain on uv, big wet-patch roughness on uv1
+function planeUV(geo, ox, oy, tile, tile1 = 32) {
+  const p = geo.attributes.position, uv = geo.attributes.uv, uv1 = new Float32Array(p.count * 2);
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i) + ox, y = p.getY(i) + oy;
+    uv.setXY(i, x / tile, y / tile); uv1[i * 2] = x / tile1; uv1[i * 2 + 1] = y / tile1;
+  }
+  uv.needsUpdate = true; geo.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
+}
+asphaltRough.channel = 1; asphaltRough.repeat.set(1, 1);
+
+/* ------------------------------------------------------------------ world: ground, roads, markings */
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x6a6e76, map: PBR.asphalt.map, normalMap: PBR.asphalt.normalMap, normalScale: new THREE.Vector2(0.7, 0.7), roughnessMap: asphaltRough, roughness: 1, metalness: 0, envMapIntensity: 0.3 });
+const groundGeo = new THREE.PlaneGeometry(7000, 7000); planeUV(groundGeo, 0, 0, 5);
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+scene.add(ground);
+
+const roadMat = new THREE.MeshStandardMaterial({ color: 0x4a4e56, map: PBR.asphalt.map, normalMap: PBR.asphalt.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughnessMap: asphaltRough, roughness: 0.9, metalness: 0, envMapIntensity: 0.4 });
+function slab(x0, x1, z0, z1, mat, y = 0.01) {
+  const geo = new THREE.PlaneGeometry(Math.abs(x1 - x0), Math.abs(z1 - z0)); planeUV(geo, (x0 + x1) / 2, -(z0 + z1) / 2, 4);
+  const m = new THREE.Mesh(geo, mat);
+  m.rotation.x = -Math.PI / 2; m.position.set((x0 + x1) / 2, y, (z0 + z1) / 2); m.receiveShadow = true;
+  scene.add(m); return m;
+}
+slab(420, -2500, -8.2, 8.2, roadMat);
+slab(140, 18, -62, -8.2, roadMat, 0.008);        // truck-stop lot
+for (const dx of [0, -760]) slab(-104 + dx, -250 + dx, -62, -8.2, roadMat, 0.008); // dock yards
+
+const stripeGeos = { white: [], yellow: [] };
+function stripe(kind, x0, x1, z, w = 0.16) {
+  const g = new THREE.PlaneGeometry(Math.abs(x1 - x0), w); g.rotateX(-Math.PI / 2);
+  g.translate((x0 + x1) / 2, 0.02, z); stripeGeos[kind].push(g);
+}
+function stripeZ(kind, x, z0, z1, w = 0.16) {
+  const g = new THREE.PlaneGeometry(w, Math.abs(z1 - z0)); g.rotateX(-Math.PI / 2);
+  g.translate(x, 0.02, (z0 + z1) / 2); stripeGeos[kind].push(g);
+}
+for (let x = 420; x > -2500; x -= 12) { stripe('white', x, x - 3.2, 3.75, 0.14); stripe('white', x, x - 3.2, -3.75, 0.14); }
+stripe('yellow', 420, -2500, 0.18, 0.12); stripe('yellow', 420, -2500, -0.18, 0.12);
+stripe('white', 420, 150, -7.6); stripe('white', 0, -100, -7.6); stripe('white', -250, -860, -7.6); stripe('white', -1010, -2500, -7.6);
+stripe('white', 420, -2500, 7.6);
+for (const z of [-22.5, -27.1, -31.7, -36.3, -40.9, -45.5, -50.1, -54.7]) stripe('white', 96, 44, z, 0.14);
+for (const dx of [0, -760]) {
+  for (let k = -3; k <= 5; k++) { const x = -176 + dx + k * 8; stripeZ('yellow', x - 4, -61.8, -44, 0.14); }
+}
+const markMat = {
+  white: new THREE.MeshStandardMaterial({ color: 0xd8dce3, roughness: 0.55, emissive: 0x15181e }),
+  yellow: new THREE.MeshStandardMaterial({ color: 0xe0a92c, roughness: 0.55, emissive: 0x1c1404 }),
+};
+for (const k of ['white', 'yellow']) {
+  const m = new THREE.Mesh(mergeGeometries(stripeGeos[k]), markMat[k]); m.receiveShadow = true; scene.add(m);
+}
+
+/* ------------------------------------------------------------------ lamps (instanced) + light pools + wet streaks */
+const lamps = [];
+for (let x = 400; x > -2480; x -= 46) lamps.push(V3(x, 10, 10.2));
+for (const [x, z] of [[34, -20], [74, -20], [114, -20], [34, -44], [74, -44], [114, -44], [54, -60], [100, -60]]) lamps.push(V3(x, 10, z));
+for (const dx of [0, -760]) for (const [x, z] of [[-112, -14], [-150, -14], [-196, -14], [-236, -14], [-130, -40], [-215, -38]]) lamps.push(V3(x + dx, 10, z));
+const lampTop = (p) => p.clone();
+
+(function buildLamps() {
+  const poleG = new THREE.CylinderGeometry(0.11, 0.16, 10, 10); poleG.translate(0, 5, 0);
+  const armG = new THREE.BoxGeometry(2.2, 0.14, 0.14); armG.translate(1.0, 9.9, 0);
+  const headG = new THREE.BoxGeometry(0.9, 0.16, 0.42); headG.translate(1.9, 9.8, 0);
+  const pole = new THREE.InstancedMesh(poleG, new THREE.MeshStandardMaterial({ color: 0x3a404a, metalness: 0.6, roughness: 0.4 }), lamps.length);
+  const arm = new THREE.InstancedMesh(armG, pole.material, lamps.length);
+  const head = new THREE.InstancedMesh(headG, new THREE.MeshStandardMaterial({ color: 0xffd9a8, emissive: 0xffb062, emissiveIntensity: 2.5 }), lamps.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion();
+  lamps.forEach((p, i) => {
+    const ang = p.z > 0 ? Math.PI / 2 : -Math.PI / 2; // arms reach over the road / lot
+    q.setFromAxisAngle(V3(0, 1, 0), ang);
+    m.compose(V3(p.x, 0, p.z), q, V3(1, 1, 1));
+    pole.setMatrixAt(i, m); arm.setMatrixAt(i, m); head.setMatrixAt(i, m);
+    const dir = p.z > 0 ? -1 : 1; p.z += dir * 1.9; p.y = 9.7; // light source = lamp head
+  });
+  pole.castShadow = true;
+  scene.add(pole, arm, head);
+
+  const pool = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ map: glowTex, color: 0xff9a4a, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false }), lamps.length);
+  lamps.forEach((p, i) => { m.compose(V3(p.x, 0.03, p.z), new THREE.Quaternion(), V3(26, 1, 26)); pool.setMatrixAt(i, m); });
+  scene.add(pool);
+})();
+
+const streaks = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: streakTex, color: 0xffa35a, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false }), lamps.length);
+streaks.frustumCulled = false; scene.add(streaks);
+const _sm = new THREE.Matrix4(), _sq = new THREE.Quaternion(), _sUp = V3(0, 1, 0), _sPos = V3(), _sScale = V3();
+function updateStreaks() {
+  for (let i = 0; i < lamps.length; i++) {
+    const p = lamps[i];
+    const dx = camera.position.x - p.x, dz = camera.position.z - p.z;
+    const d = Math.hypot(dx, dz) || 1;
+    const len = clamp(d * 0.55, 6, 26);
+    _sq.setFromAxisAngle(_sUp, Math.atan2(dx, dz));
+    _sm.compose(_sPos.set(p.x + (dx / d) * len * 0.5, 0.035, p.z + (dz / d) * len * 0.5), _sq, _sScale.set(1.6, 1, len));
+    streaks.setMatrixAt(i, _sm);
+  }
+  streaks.instanceMatrix.needsUpdate = true;
+}
+
+/* wet asphalt: a real mirror of the scene (lamps, trucks, headlights), smeared into vertical streaks and
+   broken up by the asphalt grain and puddle mask. Desktop only — it renders the scene a second time at half size. */
+let wet = null;
+if (!MOBILE) {
+  wet = new Reflector(new THREE.PlaneGeometry(520, 520), {
+    textureWidth: Math.round(innerWidth * 0.5), textureHeight: Math.round(innerHeight * 0.5), clipBias: 0.003, multisample: 0,
+    shader: {
+      uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null },
+        tWet: { value: asphaltRough }, tNrm: { value: PBR.asphalt.normalMap }, uStrength: { value: 0.75 }, uCam: { value: V3() } },
+      vertexShader: `uniform mat4 textureMatrix; varying vec4 vUv; varying vec3 vW;
+        void main(){ vUv = textureMatrix * vec4(position, 1.0); vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+      fragmentShader: `uniform vec3 color; uniform sampler2D tDiffuse; uniform sampler2D tWet; uniform sampler2D tNrm; uniform float uStrength; uniform vec3 uCam;
+        varying vec4 vUv; varying vec3 vW;
+        void main(){
+          float puddle = 1.0 - smoothstep(0.25, 0.8, texture2D(tWet, vW.xz / 32.0).g / 0.8);
+          float wetness = 0.38 + 0.62 * puddle;
+          vec2 nrm = texture2D(tNrm, vW.xz / 4.0).xy - 0.5;
+          vec2 uv = vUv.xy / vUv.w + nrm * 0.035 * (1.0 - puddle);
+          // streak blur: long vertical smear on damp asphalt, nearly sharp in puddles
+          float len = mix(0.06, 0.008, puddle);
+          vec3 r = vec3(0.0); float wsum = 0.0;
+          for (int i = -4; i <= 4; i++) { float t = float(i) / 4.0; float w = 1.0 - abs(t) * 0.7; r += texture2D(tDiffuse, uv + vec2(0.0, t * len)).rgb * w; wsum += w; }
+          r /= wsum;
+          vec3 v = normalize(uCam - vW);
+          float fres = 0.08 + 0.92 * pow(1.0 - clamp(v.y, 0.0, 1.0), 4.0);
+          float d = length(uCam.xz - vW.xz);
+          float fade = 1.0 - smoothstep(120.0, 250.0, d);
+          gl_FragColor = vec4(r * color * wetness * fres * uStrength * fade, 1.0);
+        }`,
+    },
+  });
+  wet.material.transparent = true; wet.material.blending = THREE.AdditiveBlending; wet.material.depthWrite = false;
+  wet.rotation.x = -Math.PI / 2; wet.position.y = 0.04; wet.renderOrder = 1;
+  wet.material.uniforms.color.value.setRGB(1, 1, 1);
+  // the mirror pass reuses this frame's shadow maps instead of re-rendering them
+  const mirror = wet.onBeforeRender;
+  wet.onBeforeRender = (...a) => { const au = renderer.shadowMap.autoUpdate; renderer.shadowMap.autoUpdate = false; mirror(...a); renderer.shadowMap.autoUpdate = au; };
+  scene.add(wet);
+  streaks.material.opacity = 0.22; // the mirror now carries most of the lamp reflections
+}
+function updateWet() {
+  if (!wet) return;
+  wet.position.x = Math.round(camera.position.x / 4) * 4; wet.position.z = Math.round(camera.position.z / 4) * 4;
+  wet.material.uniforms.uCam.value.copy(camera.position);
+}
+
+const lightPool = [];
+for (let i = 0; i < (MOBILE ? 2 : 4); i++) { const l = new THREE.PointLight(0xffa255, 1400, 46, 2); scene.add(l); lightPool.push(l); }
+// the pool's lights sit on the lamps nearest to `focus`, nearest first (same result as sorting all lamps,
+// without allocating every frame)
+const _near = lightPool.map(() => ({ p: null, d: Infinity }));
+function assignLampLights(focus) {
+  for (const n of _near) { n.p = null; n.d = Infinity; }
+  for (const p of lamps) {
+    const d = p.distanceToSquared(focus);
+    if (d >= _near[_near.length - 1].d) continue;
+    let k = _near.length - 1;
+    while (k > 0 && _near[k - 1].d > d) { _near[k].p = _near[k - 1].p; _near[k].d = _near[k - 1].d; k--; }
+    _near[k].p = p; _near[k].d = d;
+  }
+  lightPool.forEach((l, i) => l.position.copy(_near[i].p));
+}
+
+const hemi = new THREE.HemisphereLight(0x22386e, 0x0a0b10, 0.65); scene.add(hemi);
+const moon = new THREE.DirectionalLight(0x9db2e6, 0.9);
+moon.castShadow = true; moon.shadow.mapSize.set(MOBILE ? 1024 : 2048, MOBILE ? 1024 : 2048);
+Object.assign(moon.shadow.camera, { left: -34, right: 34, top: 34, bottom: -34, near: 1, far: 160 });
+moon.shadow.bias = -0.0004; moon.shadow.normalBias = 0.04;
+scene.add(moon, moon.target);
+
+/* ------------------------------------------------------------------ horizon: hills + city lights */
+(function horizon() {
+  const segs = 220, R = 1900, v = [], idx = [];
+  const r = rand(5);
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const hgt = 18 + 26 * Math.abs(Math.sin(a * 3.1) * Math.cos(a * 1.7)) + r() * 10;
+    v.push(Math.cos(a) * R - 900, -2, Math.sin(a) * R, Math.cos(a) * R - 900, hgt, Math.sin(a) * R);
+    if (i < segs) { const k = i * 2; idx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3)); g.setIndex(idx);
+  const hills = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x050a1a, fog: false, side: THREE.DoubleSide }));
+  scene.add(hills);
+  const pts = [], cols = [];
+  const c1 = new THREE.Color(1.0, 0.62, 0.3), c2 = new THREE.Color(0.85, 0.9, 1.0);
+  for (let i = 0; i < 2600; i++) {
+    const a = r() * Math.PI * 2, rr = 1500 + r() * 300;
+    if (Math.abs(Math.sin(a)) < 0.25 && r() < 0.3) continue;
+    pts.push(Math.cos(a) * rr - 900, 1 + r() * 7, Math.sin(a) * rr);
+    const c = r() < 0.75 ? c1 : c2; cols.push(c.r, c.g, c.b);
+  }
+  const pg = new THREE.BufferGeometry();
+  pg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  pg.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  scene.add(new THREE.Points(pg, new THREE.PointsMaterial({ size: 2.2, sizeAttenuation: false, vertexColors: true, fog: false, transparent: true, opacity: 0.85 })));
+})();
+
+/* ------------------------------------------------------------------ rain */
+let rain = null;
+if (!MOBILE && !REDUCED) {
+  const N = 2400, pos = new Float32Array(N * 6), r = rand(9);
+  for (let i = 0; i < N; i++) {
+    const x = (r() - 0.5) * 70, y = r() * 40, z = (r() - 0.5) * 70;
+    pos.set([x, y, z, x + 0.06, y + 0.9, z + 0.02], i * 6);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  rain = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x9fb4dc, transparent: true, opacity: 0.22, depthWrite: false }));
+  rain.frustumCulled = false; scene.add(rain);
+}
+function updateRain(dt) {
+  if (!rain) return;
+  const a = rain.geometry.attributes.position.array;
+  for (let i = 0; i < a.length; i += 6) {
+    a[i + 1] -= dt * 24; a[i + 4] -= dt * 24;
+    if (a[i + 1] < -2) { a[i + 1] += 40; a[i + 4] += 40; }
+  }
+  rain.geometry.attributes.position.needsUpdate = true;
+  rain.position.set(camera.position.x, camera.position.y - 14, camera.position.z);
+}
+
+/* ------------------------------------------------------------------ warehouses */
+const DOCK_Z = -62, DOCK_H = 1.25;
+const docks = {};
+function buildWarehouse(cx, key) {
+  const W0 = cx - 64, W1 = cx + 60, BACK = -124, H = 11.5;
+  const g = new THREE.Group(); scene.add(g);
+  const wallMat = pbrMat('steel', { color: 0xb4bfd0, roughness: 1, metalness: 0.55 }); wallMat.userData.tile = 2.6;
+  const concrete = pbrMat('concrete', { color: 0x6c717a, roughness: 1, metalness: 0, envMapIntensity: 0.5 }); concrete.userData.tile = 3;
+  const dark = new THREE.MeshStandardMaterial({ color: 0x101216, roughness: 0.9 });
+  const box = (x0, x1, y0, y1, z0, z1, mat, parent = g) => {
+    const geo = new THREE.BoxGeometry(Math.abs(x1 - x0), Math.abs(y1 - y0), Math.abs(z1 - z0));
+    if (mat.userData.tile) worldUV(geo, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2, mat.userData.tile);
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2); m.castShadow = m.receiveShadow = true; parent.add(m); return m;
+  };
+  const doorsX = []; for (let k = -3; k <= 5; k++) doorsX.push(cx + k * 8);
+  const DW = 3.0, DH = 3.1, top = DOCK_H + DH;
+  box(W0, W1, 0, DOCK_H, DOCK_Z, DOCK_Z - 0.3, concrete);
+  box(W0, W1, top, H, DOCK_Z, DOCK_Z - 0.3, wallMat);
+  let x = W0;
+  for (const dx of doorsX) { box(x, dx - DW / 2, DOCK_H, top, DOCK_Z, DOCK_Z - 0.3, wallMat); x = dx + DW / 2; }
+  box(x, W1, DOCK_H, top, DOCK_Z, DOCK_Z - 0.3, wallMat);
+  box(W0 - 0.3, W0, 0, H, DOCK_Z, BACK, wallMat); box(W1, W1 + 0.3, 0, H, DOCK_Z, BACK, wallMat);
+  box(W0 - 0.3, W1 + 0.3, H, H + 0.4, DOCK_Z + 0.4, BACK, new THREE.MeshStandardMaterial({ color: 0x1c2230, roughness: 0.8 }));
+  box(W0 - 0.3, W1 + 0.3, H - 0.9, H, DOCK_Z + 0.02, DOCK_Z - 0.05, new THREE.MeshStandardMaterial({ color: 0x0c1d45, roughness: 0.5, metalness: 0.3 }));
+  box(W0 - 0.3, W1 + 0.3, H - 0.95, H - 0.88, DOCK_Z + 0.05, DOCK_Z - 0.02, new THREE.MeshStandardMaterial({ color: 0xff7a3a, emissive: 0xff6a2a, emissiveIntensity: 2.2 }));
+
+  // interior shell, floor, racks, high bays
+  const innerGeo = new THREE.BoxGeometry(W1 - W0, H, BACK - DOCK_Z); worldUV(innerGeo, (W0 + W1) / 2, H / 2, (DOCK_Z + BACK) / 2, 2.6);
+  const inner = new THREE.Mesh(innerGeo, pbrMat('steel', { color: 0x6c7686, roughness: 1, metalness: 0.4, side: THREE.BackSide }));
+  inner.position.set((W0 + W1) / 2, H / 2, (DOCK_Z + BACK) / 2 - 0.31); g.add(inner);
+  const floorGeo = new THREE.PlaneGeometry(W1 - W0, Math.abs(BACK - DOCK_Z)); planeUV(floorGeo, (W0 + W1) / 2, -(DOCK_Z + BACK) / 2, 3.5);
+  // sealed warehouse floor: same concrete, but the roughness map is scaled down so the bay lights reflect
+  const floor = new THREE.Mesh(floorGeo, pbrMat('concrete', { color: 0x80868e, roughness: 0.62, metalness: 0, envMapIntensity: 0.45 }));
+  floor.rotation.x = -Math.PI / 2; floor.position.set((W0 + W1) / 2, DOCK_H, (DOCK_Z + BACK) / 2 - 0.3); floor.receiveShadow = true; g.add(floor);
+  const bay = new THREE.InstancedMesh(new THREE.BoxGeometry(1.4, 0.08, 0.5), new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xeaf1ff, emissiveIntensity: 3 }), 60);
+  let bi = 0; const m4 = new THREE.Matrix4();
+  for (let ix = 0; ix < 10; ix++) for (let iz = 0; iz < 6; iz++) { m4.makeTranslation(W0 + 8 + ix * 12, H - 0.5, DOCK_Z - 6 - iz * 9.5); bay.setMatrixAt(bi++, m4); }
+  g.add(bay);
+
+  // dock hardware for every door
+  const sealMat = new THREE.MeshStandardMaterial({ color: 0x15161a, roughness: 0.95 });
+  const panelMat = new THREE.MeshStandardMaterial({ color: 0xc5ccd6, map: doorTex, roughness: 0.5, metalness: 0.4 });
+  const lampMat = new THREE.MeshStandardMaterial({ color: 0xfff0d0, emissive: 0xffc27a, emissiveIntensity: 9 });
+  const doorPanels = {};
+  for (const dx of doorsX) {
+    box(dx - DW / 2 - 0.42, dx - DW / 2, DOCK_H - 0.2, top + 0.2, DOCK_Z + 0.45, DOCK_Z, sealMat);
+    box(dx + DW / 2, dx + DW / 2 + 0.42, DOCK_H - 0.2, top + 0.2, DOCK_Z + 0.45, DOCK_Z, sealMat);
+    box(dx - DW / 2 - 0.42, dx + DW / 2 + 0.42, top, top + 0.62, DOCK_Z + 0.45, DOCK_Z, sealMat);
+    box(dx - 1.45, dx - 1.1, 0.75, 1.15, DOCK_Z + 0.2, DOCK_Z, sealMat); box(dx + 1.1, dx + 1.45, 0.75, 1.15, DOCK_Z + 0.2, DOCK_Z, sealMat);
+    const p = box(dx - DW / 2, dx + DW / 2, DOCK_H, top, DOCK_Z - 0.4, DOCK_Z - 0.46, panelMat);
+    doorPanels[dx] = p;
+    box(dx + 1.9, dx + 2.2, top + 0.9, top + 1.05, DOCK_Z + 0.9, DOCK_Z, dark);
+    box(dx + 1.95, dx + 2.25, top + 0.78, top + 0.9, DOCK_Z + 0.95, DOCK_Z + 0.65, lampMat);
+  }
+  // racks inside
+  const upright = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, 6.6, 0.1), new THREE.MeshStandardMaterial({ color: 0x1f4fb8, roughness: 0.5, metalness: 0.4 }), 400);
+  const beam = new THREE.InstancedMesh(new THREE.BoxGeometry(2.7, 0.14, 0.08), new THREE.MeshStandardMaterial({ color: 0xf07a28, roughness: 0.5, metalness: 0.3 }), 800);
+  let ui = 0, bi2 = 0;
+  const rackSlots = [];
+  for (const rz of [-84, -86.4, -98, -100.4, -112, -114.4]) {
+    for (let k = 0; k < 30; k++) {
+      const x0 = W0 + 8 + k * 2.8;
+      if (ui < 400) { m4.makeTranslation(x0, DOCK_H + 3.3, rz); upright.setMatrixAt(ui++, m4); }
+      for (const lv of [0.15, 2.3, 4.45]) {
+        for (const zz of [rz + 0.05, rz - 0.05]) if (bi2 < 800 && k < 29) { m4.makeTranslation(x0 + 1.4, DOCK_H + lv + 0.9, zz + (zz > rz ? 0.5 : -0.5) * 0); beam.setMatrixAt(bi2++, m4); }
+        if (k < 29 && (k + lv * 3) % 5 !== 0) rackSlots.push(V3(x0 + 1.4, DOCK_H + lv + (lv > 0.2 ? 0.98 : 0), rz + (rz % 1 === 0 ? 0.6 : -0.6)));
+      }
+    }
+  }
+  upright.count = ui; beam.count = bi2; g.add(upright, beam);
+
+  // forklift + staging
+  docks[key] = { cx, doorPanels, rackSlots, group: g, stage: [V3(cx - 1.7, DOCK_H, -70.5), V3(cx, DOCK_H, -70.5), V3(cx + 1.7, DOCK_H, -70.5)] };
+  return docks[key];
+}
+buildWarehouse(-176, 'A');
+buildWarehouse(-936, 'B');
+
+const dockLights = [new THREE.PointLight(0xe6efff, 900, 40, 2), new THREE.PointLight(0xe6efff, 600, 34, 2)];
+dockLights.forEach((l) => scene.add(l));
+const dockSpot = new THREE.SpotLight(0xffc68a, 2600, 40, 0.75, 0.6, 1.6); scene.add(dockSpot, dockSpot.target);
+
+/* ------------------------------------------------------------------ truck assets */
+const NAME_DYNAMIC = /^(wheel_(FL|FR|D[01][LR])|twheel_[01][LR]|door_[LR]|fork_carriage|fk_wheel[FR]_[LR])$/;
+const MAT = {};
+function makeMaterials(img) {
+  const trailerSide = canvasTex(4096, 640, (g, w, h) => {
+    const bg = g.createLinearGradient(0, 0, 0, h); bg.addColorStop(0, '#f4f6f8'); bg.addColorStop(1, '#e3e7ec');
+    g.fillStyle = bg; g.fillRect(0, 0, w, h);
+    const lh = h * 0.74, lw = lh * (img.color.width / img.color.height);
+    g.drawImage(img.color, w * 0.40 - lw / 2, h * 0.13, lw, lh);
+    const sw = g.createLinearGradient(w * 0.62, 0, w, 0); sw.addColorStop(0, 'rgba(243,163,58,0)'); sw.addColorStop(0.3, '#f3a33a'); sw.addColorStop(1, '#ff6a3d');
+    g.fillStyle = sw; g.beginPath(); g.moveTo(w * 0.62, h * 0.86); g.bezierCurveTo(w * 0.8, h * 0.84, w * 0.9, h * 0.62, w, h * 0.3); g.lineTo(w, h * 0.46); g.bezierCurveTo(w * 0.9, h * 0.74, w * 0.8, h * 0.9, w * 0.62, h * 0.9); g.fill();
+    // Montserrat is self-hosted by next/font under a generated family name: read it from the CSS variable
+    const wide = getComputedStyle(document.documentElement).getPropertyValue('--font-montserrat').trim() || 'Montserrat';
+    g.fillStyle = '#0c1d45'; g.font = `800 46px ${wide}, Arial, sans-serif`; g.textAlign = 'left';
+    g.fillText('OTR · DRY VAN · 48 STATES', w * 0.035, h * 0.9);
+    g.textAlign = 'right'; g.fillText('+1 (513) 206-5093', w * 0.975, h * 0.15);
+  }, { flipY: false });
+  const cabLogo = canvasTex(1024, 512, (g, w, h) => {
+    const lw = w * 0.92, lh = lw * (img.color.height / img.color.width);
+    g.drawImage(img.color, (w - lw) / 2, (h - lh) / 2, lw, lh);
+  }, { flipY: false });
+  const badge = canvasTex(512, 512, (g, w) => {
+    const r = w / 2;
+    const ring = g.createLinearGradient(0, 0, w, w); ring.addColorStop(0, '#f4f6f9'); ring.addColorStop(0.5, '#8d96a3'); ring.addColorStop(1, '#eef1f5');
+    g.fillStyle = ring; g.beginPath(); g.arc(r, r, r, 0, 7); g.fill();
+    g.fillStyle = '#0c1d45'; g.beginPath(); g.arc(r, r, r * 0.88, 0, 7); g.fill();
+    const mw = w * 0.66, mh = mw * (img.mark.height / img.mark.width);
+    g.drawImage(img.mark, r - mw / 2, r - mh / 2, mw, mh);
+  }, { flipY: false });
+  Object.assign(MAT, {
+    paint_pearl: new THREE.MeshPhysicalMaterial({ color: 0xe7eaee, metalness: 0.22, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.09, side: THREE.DoubleSide }),
+    badge: new THREE.MeshStandardMaterial({ map: badge, metalness: 0.55, roughness: 0.25, polygonOffset: true, polygonOffsetFactor: -2 }),
+    chrome: new THREE.MeshStandardMaterial({ color: 0xeef1f5, metalness: 1, roughness: 0.06, side: THREE.DoubleSide }),
+    bumper: new THREE.MeshStandardMaterial({ color: 0xcfd4db, metalness: 0.92, roughness: 0.16 }),
+    alu: new THREE.MeshStandardMaterial({ color: 0xcfd4db, metalness: 0.92, roughness: 0.24, side: THREE.DoubleSide }),
+    glass: new THREE.MeshPhysicalMaterial({ color: 0x05080f, metalness: 0.3, roughness: 0.02, clearcoat: 1, clearcoatRoughness: 0.0, emissive: 0x000000 }),
+    rubber: new THREE.MeshStandardMaterial({ color: 0x101113, roughness: 0.86, side: THREE.DoubleSide }),
+    trim_dark: new THREE.MeshStandardMaterial({ color: 0x191c23, roughness: 0.5, metalness: 0.25, side: THREE.DoubleSide }),
+    steel_dark: new THREE.MeshStandardMaterial({ color: 0x2b2f37, roughness: 0.5, metalness: 0.55, side: THREE.DoubleSide }),
+    headlight: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff0d6, emissiveIntensity: 3.2, side: THREE.DoubleSide }),
+    marker_amber: new THREE.MeshStandardMaterial({ color: 0xffae3a, emissive: 0xff9226, emissiveIntensity: 9 }),
+    tail_red: new THREE.MeshStandardMaterial({ color: 0xc4141a, emissive: 0xff1a12, emissiveIntensity: 3.5 }),
+    trailer_white: new THREE.MeshPhysicalMaterial({ color: 0xeef0f3, metalness: 0.06, roughness: 0.44, clearcoat: 0.2, clearcoatRoughness: 0.2 }),
+    trailer_side: new THREE.MeshPhysicalMaterial({ map: trailerSide, metalness: 0.15, roughness: 0.3, clearcoat: 0.6, clearcoatRoughness: 0.1 }),
+    cab_logo: new THREE.MeshStandardMaterial({ map: cabLogo, transparent: true, roughness: 0.25, metalness: 0.2, polygonOffset: true, polygonOffsetFactor: -2 }),
+    trailer_interior: new THREE.MeshStandardMaterial({ color: 0x9a9da2, roughness: 0.6, metalness: 0.3, side: THREE.DoubleSide }),
+    trailer_floor: new THREE.MeshStandardMaterial({ color: 0x6b4a2b, roughness: 0.8, side: THREE.DoubleSide }),
+    wrap: new THREE.MeshPhysicalMaterial({ color: 0xe6edf5, roughness: 0.2, transparent: true, opacity: 0.5, clearcoat: 0.6, depthWrite: false }),
+    fork_orange: new THREE.MeshStandardMaterial({ color: 0xf08a2a, roughness: 0.42, metalness: 0.15 }),
+  });
+}
+
+function bake(node) {
+  node.updateMatrixWorld(true);
+  const inv = node.matrixWorld.clone().invert();
+  const groups = new Map(), drop = [];
+  (function walk(o) {
+    for (const c of [...o.children]) {
+      if (NAME_DYNAMIC.test(c.name)) { bake(c); continue; }
+      if (c.isMesh) {
+        const src = c.material;
+        const mat = MAT[src.name] || src;
+        if (!MAT[src.name] && /trim|steel|skirt|tape|rubber/.test(src.name)) mat.side = THREE.DoubleSide;
+        const geo = c.geometry.clone();
+        geo.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, c.matrixWorld));
+        for (const k of Object.keys(geo.attributes)) if (!['position', 'normal', 'uv'].includes(k)) geo.deleteAttribute(k);
+        if (!mat.map) geo.deleteAttribute('uv');
+        const key = mat.uuid;
+        if (!groups.has(key)) groups.set(key, { mat, geos: [] });
+        groups.get(key).geos.push(geo.index ? geo : geo);
+        drop.push(c);
+      }
+      walk(c);
+    }
+  })(node);
+  drop.forEach((c) => c.parent.remove(c));
+  for (const { mat, geos } of groups.values()) {
+    const merged = mergeGeometries(geos.map((g) => (g.index ? g : g)), false);
+    if (!merged) continue;
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = !mat.transparent; mesh.receiveShadow = true;
+    node.add(mesh);
+  }
+  // prune empty non-dynamic groups
+  const empties = [];
+  node.traverse((o) => { if (!o.isMesh && o !== node && !NAME_DYNAMIC.test(o.name) && o.children.length === 0) empties.push(o); });
+  empties.forEach((o) => o.removeFromParent());
+}
+
+/* ------------------------------------------------------------------ rig: tractor + trailer pose from a path */
+const KP = 0;           // tractor origin sits on the fifth-wheel centre (Volvo build)
+const TRACTOR_Y = -0.06; // seat the 1.37 m fifth wheel under the trailer's 1.32 m deck (tyres squat 6 cm)
+const R_TRACTOR = 0.554, R_TRAILER = 0.528;
+const AXLE = 12.8;      // kingpin → trailer tandem centre
+class Rig {
+  constructor(tractor, trailer) {
+    this.tractor = tractor; this.trailer = trailer;
+    this.wheels = []; this.steer = []; this.twheels = [];
+    tractor.traverse((o) => { if (/^wheel_/.test(o.name)) { o.rotation.order = 'YXZ'; (/F[LR]$/.test(o.name) ? this.steer : this.wheels).push(o); } });
+    trailer.traverse((o) => { if (/^twheel_/.test(o.name)) { o.rotation.order = 'YXZ'; this.twheels.push(o); } });
+    this.doors = ['door_L', 'door_R'].map((n) => trailer.getObjectByName(n));
+    this.dist = 0; this.tdist = 0; this.prevK = null; this.prevA = null;
+    this.K = V3(); this.h = V3(1, 0, 0); this.t = V3(1, 0, 0);
+  }
+  setPose(K, h, A, steer = 0) {
+    if (this.prevK) {
+      this.dist += K.clone().sub(this.prevK).dot(h);
+      const tdir = K.clone().sub(A).normalize();
+      this.tdist += A.clone().sub(this.prevA).dot(tdir);
+    }
+    this.prevK = K.clone(); this.prevA = A.clone();
+    this.K.copy(K); this.h.copy(h).normalize();
+    this.tractor.position.copy(K).addScaledVector(this.h, -KP); this.tractor.position.y = TRACTOR_Y;
+    this.tractor.rotation.y = Math.atan2(-this.h.z, this.h.x);
+    this.t.copy(K).sub(A).setY(0).normalize();
+    this.trailer.position.copy(K);
+    this.trailer.rotation.y = Math.atan2(-this.t.z, this.t.x);
+    const spin = -this.dist / R_TRACTOR, tspin = -this.tdist / R_TRAILER;
+    for (const w of this.wheels) w.rotation.z = spin;
+    for (const w of this.steer) { w.rotation.z = spin; w.rotation.y = steer; }
+    for (const w of this.twheels) w.rotation.z = tspin;
+  }
+  setDoors(open) { // 0 closed → 1 folded flat against the sides
+    const a = sstep(0, 1, open) * Math.PI * 1.5;
+    if (this.doors[0]) this.doors[0].rotation.y = -a;
+    if (this.doors[1]) this.doors[1].rotation.y = a;
+  }
+}
+
+/* ------------------------------------------------------------------ paths */
+const P = (pts) => new THREE.CatmullRomCurve3(pts.map(([x, z]) => V3(x, 0, z)), false, 'centripetal');
+const shift = (pts, dx) => pts.map(([x, z]) => [x + dx, z]);
+function pointAtS(c, s) {
+  const L = c.getLength();
+  if (s < 0) return c.getPointAt(0).addScaledVector(c.getTangentAt(0), s);
+  if (s > L) return c.getPointAt(1).addScaledVector(c.getTangentAt(1), s - L);
+  return c.getPointAt(s / L);
+}
+function tangentAtS(c, s) { return c.getTangentAt(clamp(s / c.getLength(), 0, 1)); }
+function sOf(c, x, z) {
+  const L = c.getLength(); let best = 0, bd = Infinity;
+  for (let i = 0; i <= 4000; i++) { const p = c.getPointAt(i / 4000); const d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < bd) { bd = d; best = i / 4000; } }
+  return best * L;
+}
+const DX = -760;
+const lotApproach = [[-100, -5.6], [-118, -8], [-128, -16], [-138, -24], [-150, -27], [-168, -27], [-186, -26], [-198, -21], [-206, -14]];
+const dockLane = (cx) => [[cx - 8, -30], [cx - 2.5, -38], [cx - 0.3, -46], [cx, -54], [cx, -62], [cx, -75], [cx, -95]];
+const pullOut = (cx) => [[cx, -95], [cx, -75], [cx, -60], [cx, -46.8], [cx, -34], [cx - 1.5, -22], [cx - 6, -12.5], [cx - 15, -6.6], [cx - 30, -5.6]];
+
+const F1 = P([[330, -5.6], [200, -5.6], [150, -5.6], [132, -9], [124, -18], [114, -28], [100, -33.6], [80, -34], [62, -34], [48, -34], [38, -31], [30, -24], [24, -14], [16, -7], [4, -5.6], [-60, -5.6], ...lotApproach]);
+function retrace(curve, len = 14) { const L = curve.getLength(), out = []; for (let d = 0; d <= len; d += 2) { const p = curve.getPointAt((L - d) / L); out.push([p.x, p.z]); } return out; }
+const R1 = P([...retrace(F1), ...dockLane(-176)]);
+const F2 = P([...pullOut(-176), [-400, -5.6], [-700, -5.6], ...shift(lotApproach, DX)]);
+const R2 = P([...retrace(F2), ...dockLane(-936)]);
+const F3 = P([...pullOut(-936), [-1200, -5.6], [-1700, -5.6], [-2300, -5.6]]);
+
+const S = {
+  park: sOf(F1, 62, -34),
+  dockA: sOf(R1, -176, -46.8), startA: sOf(F2, -176, -46.8),
+  dockB: sOf(R2, -936, -46.8), startB: sOf(F3, -936, -46.8),
+};
+S.introFrom = S.park - 150;
+S.far = sOf(F3, -1480, -5.6);
+
+const SEG = [
+  { p0: 0.0, p1: 0.165, c: F1, s0: S.park, s1: F1.getLength(), dir: 1, e: inOut },
+  { p0: 0.17, p1: 0.232, c: R1, s0: 0, s1: S.dockA, dir: -1, e: inOut },
+  { p0: 0.378, p1: 0.64, c: F2, s0: S.startA, s1: F2.getLength(), dir: 1, e: inOut },
+  { p0: 0.645, p1: 0.69, c: R2, s0: 0, s1: S.dockB, dir: -1, e: inOut },
+  { p0: 0.835, p1: 1.0, c: F3, s0: S.startB, s1: S.far, dir: 1, e: inQuad },
+];
+function truckState(p, introS = null) {
+  if (introS !== null) return { c: F1, s: introS, dir: 1 };
+  let seg = SEG[0];
+  for (const sg of SEG) if (p >= sg.p0) seg = sg;
+  const t = (p - seg.p0) / (seg.p1 - seg.p0);
+  return { c: seg.c, s: lerp(seg.s0, seg.s1, seg.e(clamp(t, 0, 1))), dir: seg.dir };
+}
+function poseFrom({ c, s, dir }) {
+  const K = pointAtS(c, s);
+  const tan = tangentAtS(c, s);
+  const h = tan.clone().multiplyScalar(dir);
+  const A = pointAtS(c, s - dir * AXLE);
+  const t2 = tangentAtS(c, s + 1.5), t1 = tangentAtS(c, s - 1.5);
+  const dth = Math.atan2(t1.x * t2.z - t1.z * t2.x, t1.x * t2.x + t1.z * t2.z) / 3;
+  const steer = clamp(-Math.atan(6.4 * dth) * dir, -0.6, 0.6);
+  return { K, h, A, steer };
+}
+
+/* ------------------------------------------------------------------ camera: shot list
+   Each shot runs over a slice of the story and is joined to the next one by a hard cut, like an edit.
+   Key kinds (positions are [forward, up, left] in metres, relative to the truck's fifth wheel):
+     f  — car-mount: camera and target ride with the truck
+     at — tripod: camera planted where the truck will be at story point `at`; `t` = look at the live truck
+     w  — tripod in world coordinates (with `t`: pans to follow the live truck)
+   fov is the vertical lens angle on a 16:10 screen; narrow screens get a wider lens automatically. */
+const SHOTS = [
+  // PAY — leaving the truck stop
+  { p0: 0.0, name: 'hero push-in', A: { f: [[15, 2.1, 9.5], [1, 3.2, 0]] }, B: { f: [[10.5, 0.85, 5.6], [3, 2.4, 0]] }, fov: [36, 40] },
+  { p0: 0.055, name: 'drive-by', A: { at: 0.098, o: [7, 0.9, 6.5], t: [4, 2.2, 0] }, B: { at: 0.098, o: [6, 0.8, 7.2], t: [-3, 2.4, 0] }, fov: [30, 38], ease: 'lin' },
+  { p0: 0.105, name: 'helicopter follow', A: { f: [[-30, 17, 15], [8, 0, -2]] }, B: { f: [[-12, 10, 19], [10, 1, 0]] }, fov: [40, 40], ease: 'lin' },
+  // HOOK & DROP — back in, load, pull out
+  { p0: 0.168, name: 'dock POV, trailer backs in', A: { w: [[-171.2, 0.75, -57.2], [-176.2, 2.4, -38]] }, B: { w: [[-172, 0.95, -57.8], [-176, 2.4, -48]] }, fov: [44, 40], roll: [0.05, 0.02] },
+  { p0: 0.232, name: 'door rises (inside)', A: { w: [[-170.6, 1.75, -66.4], [-176, 3.0, -61]] }, B: { w: [[-171.3, 1.95, -67.8], [-176, 2.7, -61]] }, fov: [42, 40] },
+  { p0: 0.29, name: 'crane over the forklift', A: { w: [[-171, 2.9, -74], [-176, 2.0, -62]] }, B: { w: [[-171.6, 6.2, -79], [-176, 1.6, -63]] }, fov: [40, 42] },
+  { p0: 0.37, name: 'wheel-level tracking', A: { f: [[-3, 0.6, 3.3], [7, 1.4, 0.4]] }, B: { f: [[2, 0.55, 3.1], [11, 1.6, 0]] }, fov: [50, 46], shake: 0.025 },
+  // WHY — the highway
+  { p0: 0.44, name: 'long-lens side tracking', A: { f: [[9, 2.4, 40], [-1, 2.2, 0]] }, B: { f: [[2, 2.0, 37], [-3, 2.2, 0]] }, fov: [14, 15], ease: 'lin' },
+  { p0: 0.5, name: 'helicopter sweep', A: { f: [[20, 15, 17], [0, 1.5, 0]] }, B: { f: [[-8, 9, 21], [4, 1.5, 0]] }, fov: [36, 38], ease: 'lin' },
+  // 24/7 — warm cab at night, then the chase
+  { p0: 0.555, name: 'cab glide', A: { f: [[10, 3.8, 7.5], [3, 2.6, 0]] }, B: { f: [[5.5, 3.5, 8], [1.5, 2.8, 0]] }, fov: [32, 30], shake: 0.01 },
+  { p0: 0.6, name: 'low rear chase', A: { f: [[-26, 1.1, -2.6], [0, 2.6, 0]] }, B: { f: [[-21, 0.9, -2.0], [4, 2.7, 0]] }, fov: [30, 32], shake: 0.02, ease: 'lin' },
+  // NO CHASING — unload at B
+  { p0: 0.643, name: 'high three-quarter backing', A: { w: [[-936 + 16, 12, -28]], t: [-6, 1.5, 0] }, B: { w: [[-936 + 11, 8.5, -35]], t: [-8, 1.5, 0] }, fov: [40, 38] },
+  { p0: 0.69, name: 'dock floor profile', A: { w: [[-927, 2.4, -76], [-936.5, 1.9, -64]] }, B: { w: [[-928.5, 2.2, -74.5], [-936.5, 2.1, -63.5]] }, fov: [40, 40] },
+  { p0: 0.815, name: 'pull-away past the lens', A: { w: [[-936 - 10, 1.2, -38]], t: [4, 2.2, 0] }, B: { w: [[-936 - 7, 1.0, -31]], t: [-2, 2.4, 0] }, fov: [40, 46], cones: 0 },
+  // POWER — the road home
+  { p0: 0.86, name: 'bumper-cam at speed', A: { f: [[9.5, 0.5, 2.7], [0, 1.7, 0.6]] }, B: { f: [[8.4, 0.55, 3.0], [-4, 1.9, 0.4]] }, fov: [46, 44], shake: 0.03 },
+  { p0: 0.93, name: 'roadside pass, whip-pan into the sunset', A: { w: [[-1432, 1.1, -1.6]], t: [4, 2.0, 0] }, B: { w: [[-1432, 1.6, -1.8]], t: [-6, 2.6, 0] }, fov: [26, 22], ease: 'lin' },
+];
+SHOTS.forEach((sh, i) => (sh.p1 = SHOTS[i + 1] ? SHOTS[i + 1].p0 : 1));
+const INTRO_CAM = { w: [[168, 26, 22], [120, 0, -16]] };
+
+const anchors = new Map();
+function anchorAt(pA) {
+  if (!anchors.has(pA)) { const ps = poseFrom(truckState(pA)); anchors.set(pA, { K: ps.K, h: ps.h }); }
+  return anchors.get(pA);
+}
+function inFrame(K, h, v) {
+  const left = V3(h.z, 0, -h.x);
+  return K.clone().addScaledVector(h, v[0]).add(V3(0, v[1], 0)).addScaledVector(left, v[2]);
+}
+function keyPose(key, rig) {
+  if (key.w) return { o: V3(...key.w[0]), l: key.t ? inFrame(rig.K, rig.h, key.t) : V3(...key.w[1]) };
+  if (key.f) return { o: inFrame(rig.K, rig.h, key.f[0]), l: inFrame(rig.K, rig.h, key.f[1]) };
+  const an = anchorAt(key.at);
+  return { o: inFrame(an.K, an.h, key.o), l: key.t ? inFrame(rig.K, rig.h, key.t) : inFrame(an.K, an.h, key.l) };
+}
+function shotAt(p) { let sh = SHOTS[0]; for (const s2 of SHOTS) if (p >= s2.p0) sh = s2; return sh; }
+// narrow (portrait) screens get a wider lens so the truck still fits across
+function lensFor(fov) { const a = camera.aspect; return Math.min(72, fov * lerp(1.55, 1, clamp((a - 0.46) / (1.6 - 0.46), 0, 1))); }
+function cameraFor(p, rig) {
+  const sh = shotAt(p);
+  const raw = clamp((p - sh.p0) / (sh.p1 - sh.p0), 0, 1);
+  const t = sh.ease === 'lin' ? raw : inOut(raw);
+  const A = keyPose(sh.A, rig), B = keyPose(sh.B, rig);
+  return { shot: sh, t, o: A.o.lerp(B.o, t), l: A.l.lerp(B.l, t), fov: lerp(sh.fov[0], sh.fov[1], t), roll: sh.roll ? lerp(sh.roll[0], sh.roll[1], t) : 0 };
+}
+
+/* ------------------------------------------------------------------ forklift + pallets */
+const PALLET_OFF = 1.0;  // forklift origin → pallet centre along forks
+function slotLocal(row, side) { return V3(0.25 - 1.2 * row, 1.46, -side * 0.52); }
+const DYN_SLOTS = [slotLocal(11, 1), slotLocal(12, -1), slotLocal(12, 1)];
+const STATIC_SLOTS = []; for (let r = 0; r <= 10; r++) STATIC_SLOTS.push(slotLocal(r, 1), slotLocal(r, -1)); STATIC_SLOTS.push(slotLocal(11, -1));
+const LOAD = { p0: 0.255, p1: 0.358 }, UNLOAD = { p0: 0.708, p1: 0.808 };
+
+function forkCycle(t, from, to, loaded) {
+  // from = pallet centre at start, to = pallet centre at end. Forklift faces +Z (into the trailer).
+  // returns { fk: origin, lift, carry, palletPos }
+  const fkFrom = from.clone().setZ(from.z - PALLET_OFF), fkTo = to.clone().setZ(to.z - PALLET_OFF);
+  let pos, lift, carry;
+  if (t < 0.1) { pos = fkFrom; lift = loaded ? sstep(0, 0.1, t) * 0.22 : 0; carry = loaded; }
+  else if (t < 0.45) { const u = inOut((t - 0.1) / 0.35); pos = fkFrom.clone().lerp(fkTo, u); pos.x = lerp(fkFrom.x, fkTo.x, sstep(0, 0.6, u)); lift = loaded ? 0.22 : 0.0; carry = loaded; }
+  else if (t < 0.55) { pos = fkTo; const u = (t - 0.45) / 0.1; lift = loaded ? 0.22 * (1 - u) : 0.22 * u; carry = true; }
+  else if (t < 0.9) { const u = inOut((t - 0.55) / 0.35); pos = fkTo.clone().lerp(fkFrom, u); pos.x = lerp(fkTo.x, fkFrom.x, sstep(0.4, 1, u)); lift = loaded ? 0 : 0.22; carry = !loaded; }
+  else { pos = fkFrom; const u = (t - 0.9) / 0.1; lift = loaded ? 0 : 0.22 * (1 - u); carry = !loaded && u < 1; }
+  const floorY = (z) => lerp(DOCK_H, 1.46, sstep(-62.6, -61.7, z));
+  pos = pos.clone(); pos.y = floorY(pos.z + PALLET_OFF * 0.5);
+  return { fk: pos, lift, carry };
+}
+
+/* ------------------------------------------------------------------ assemble the world once assets load */
+let rig = null, traffic = [], forks = {}, pallets = [], cargoInst = null, headCones = [], spot = [];
+const world = { ready: false };
+
+function cone(len = 26, rad = 4.2) {
+  const g = new THREE.ConeGeometry(rad, len, 28, 1, true);
+  g.translate(0, -len / 2, 0); g.rotateZ(Math.PI / 2 - 0.05);
+  const m = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+    uniforms: { uLen: { value: len }, uI: { value: 1 } },
+    vertexShader: `varying float vA; varying vec3 vN; varying vec3 vV; void main(){ vA = position.x; vec4 mv = modelViewMatrix*vec4(position,1.); vN = normalize(normalMatrix*normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix*mv; }`,
+    fragmentShader: `uniform float uLen; uniform float uI; varying float vA; varying vec3 vN; varying vec3 vV;
+      void main(){ float a = clamp(vA/uLen,0.,1.); float f = pow(abs(dot(normalize(vN), normalize(vV))), 1.6);
+      float al = pow(1.-a, 2.2) * f * 0.035 * uI; gl_FragColor = vec4(vec3(1.0,0.86,0.66)*al, al); }`,
+  });
+  return new THREE.Mesh(g, m);
+}
+
+function assemble(gltf, tractorGltf, imgs) {
+  makeMaterials(imgs);
+  const root = gltf.scene;
+  const tractor = tractorGltf.scene.getObjectByName('Tractor'), trailer = root.getObjectByName('Trailer');
+  const forklift = root.getObjectByName('Forklift'), pallet = root.getObjectByName('Pallet');
+  for (const o of [tractor, trailer, forklift, pallet]) { o.removeFromParent(); o.position.set(0, 0, 0); bake(o); }
+
+  // contact shadows: soft dark footprints so the rigs sit on the asphalt instead of floating (cloned with every copy)
+  const shadowTex = canvasTex(256, 256, (g, w, h) => {
+    g.fillStyle = '#000'; g.shadowColor = '#000'; g.shadowBlur = 46;
+    g.beginPath(); g.roundRect(56, 56, w - 112, h - 112, 40); g.fill();
+  }, { srgb: false });
+  const shadowMat = (o) => new THREE.MeshBasicMaterial({ map: shadowTex, color: 0x000000, transparent: true, opacity: o, depthWrite: false });
+  const footprint = (parent, x0, x1, half, y, o) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), shadowMat(o));
+    m.scale.set((x1 - x0) * 1.5, 1, half * 2 * 1.5); m.position.set((x0 + x1) / 2, y, 0); m.renderOrder = 2; parent.add(m);
+  };
+  const ty = 0.05 - TRACTOR_Y;
+  footprint(tractor, -1.3, 7.1, 1.35, ty, 0.55);   // whole cab footprint
+  footprint(tractor, 5.0, 6.4, 1.3, ty, 0.5);      // steer axle
+  footprint(tractor, -1.4, 1.2, 1.35, ty, 0.6);    // drive tandem
+  footprint(trailer, -15.15, 0.9, 1.3, 0.05, 0.38); // trailer body
+  footprint(trailer, -14.1, -11.5, 1.35, 0.05, 0.6); // trailer tandem
+
+  rig = new Rig(tractor, trailer); scene.add(tractor, trailer);
+
+  // cargo already on board (shipper-loaded)
+  const pMeshes = []; pallet.traverse((o) => o.isMesh && pMeshes.push(o));
+  cargoInst = pMeshes.map((pm) => { const im = new THREE.InstancedMesh(pm.geometry, pm.material, STATIC_SLOTS.length); STATIC_SLOTS.forEach((sl, i) => im.setMatrixAt(i, new THREE.Matrix4().makeTranslation(sl.x, sl.y, sl.z))); trailer.add(im); return im; });
+  // racks inside both warehouses
+  for (const key of ['A', 'B']) {
+    const slots = docks[key].rackSlots;
+    pMeshes.forEach((pm) => { const im = new THREE.InstancedMesh(pm.geometry, pm.material, slots.length); slots.forEach((sl, i) => im.setMatrixAt(i, new THREE.Matrix4().compose(sl, new THREE.Quaternion().setFromAxisAngle(V3(0, 1, 0), Math.PI / 2), V3(1, 1, 1)))); docks[key].group.add(im); });
+  }
+  // the three pallets the forklifts move
+  for (let i = 0; i < 3; i++) { const p = pallet.clone(); scene.add(p); pallets.push(p); }
+
+  // forklifts
+  for (const key of ['A', 'B']) {
+    const f = forklift.clone(); f.rotation.y = -Math.PI / 2; scene.add(f);
+    f.traverse((o) => o.isMesh && (o.castShadow = true));
+    forks[key] = { obj: f, carriage: f.getObjectByName('fork_carriage'), beacon: null };
+  }
+
+  // parked rigs, docked trailers, oncoming traffic
+  // parked rigs sit with their lights off (only the amber markers stay lit)
+  const lampsOff = new THREE.MeshStandardMaterial({ color: 0x9aa0a8, metalness: 0.6, roughness: 0.15 });
+  const tailOff = new THREE.MeshStandardMaterial({ color: 0x5a0c0e, roughness: 0.3 });
+  const parked = [[64, -24.8], [60, -38.6], [68, -43.2], [62, -52.4]];
+  for (const [x, z] of parked) {
+    const tr = tractor.clone(), tl = trailer.clone();
+    tr.position.set(x - KP, TRACTOR_Y, z); tr.rotation.y = Math.PI; tl.position.set(x, 0, z); tl.rotation.y = Math.PI;
+    for (const o of [tr, tl]) o.traverse((m) => { if (m.material === MAT.headlight) m.material = lampsOff; else if (m.material === MAT.tail_red) m.material = tailOff; });
+    scene.add(tr, tl);
+  }
+  for (const dx of [0, DX]) for (const k of [2, 3, 4]) {
+    const tl = trailer.clone(); tl.position.set(-176 + dx + k * 8, 0, -46.8); tl.rotation.y = -Math.PI / 2; scene.add(tl);
+  }
+  for (let i = 0; i < 2; i++) {
+    const tr = tractor.clone(), tl = trailer.clone(); scene.add(tr, tl);
+    traffic.push({ tr, tl, off: i * 1300 });
+  }
+
+  // hero truck only: real headlight spots + soft volumetric cones + cab glow (added after cloning so copies stay cheap)
+  for (const z of [-0.95, 0.95]) {
+    const s = new THREE.SpotLight(0xfff1d8, MOBILE ? 1600 : 2400, 90, 0.42, 0.55, 1.5);
+    s.position.set(6.95, 1.0, z); s.target.position.set(30, 0, z * 3); tractor.add(s, s.target); spot.push(s);
+    const c = cone(); c.position.set(7.0, 1.0, z); tractor.add(c); headCones.push(c);
+  }
+  const cabGlow = new THREE.PointLight(0xff9a40, 0, 6, 2); cabGlow.position.set(4.3, 2.5, 0); tractor.add(cabGlow); world.cabGlow = cabGlow;
+  world.ready = true;
+}
+
+/* ------------------------------------------------------------------ per-frame state */
+let pStory = 0, pTarget = 0, intro = { t: REDUCED ? 1 : 0, active: false };
+const camPos = V3(), camLook = V3(), mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+let firstFrame = true, lastShot = null;
+
+function update(dt, time) {
+  if (!world.ready) return;
+  // story progress, smoothed
+  // the truck follows the scroll with a soft lag, and never jumps more than a sliver of story per second
+  const step = (pTarget - pStory) * (1 - Math.exp(-dt * 2.4));
+  pStory += clamp(step, -0.06 * dt * 4, 0.06 * dt * 4);
+  if (Math.abs(pTarget - pStory) < 1e-5) pStory = pTarget;
+  let p = pStory;
+  if (REDUCED) p = quantize(pTarget);
+
+  // truck
+  const introRunning = intro.t < 1;
+  const introS = introRunning ? lerp(S.introFrom, S.park, outCubic(intro.t)) : null;
+  const st = truckState(p, introRunning && p < 0.002 ? introS : null);
+  const pose = poseFrom(st);
+  rig.setPose(pose.K, pose.h, pose.A, pose.steer);
+  rig.setDoors(Math.max(sstep(0.145, 0.165, p) * (1 - sstep(0.366, 0.378, p)), sstep(0.64, 0.646, p) * (1 - sstep(0.824, 0.836, p))));
+
+  // dock roller doors
+  const openA = sstep(0.236, 0.252, p) * (1 - sstep(0.358, 0.37, p));
+  const openB = sstep(0.692, 0.705, p) * (1 - sstep(0.81, 0.824, p));
+  docks.A.doorPanels[-176].position.y = DOCK_H + 1.55 + openA * 3.05;
+  docks.B.doorPanels[-936].position.y = DOCK_H + 1.55 + openB * 3.05;
+
+  // forklifts + moving pallets
+  const trailerSlotWorld = (i) => rig.trailer.localToWorld(DYN_SLOTS[i].clone());
+  const fA = forks.A, fB = forks.B;
+  const lt = clamp((p - LOAD.p0) / (LOAD.p1 - LOAD.p0), 0, 1) * 3;
+  const ut = clamp((p - UNLOAD.p0) / (UNLOAD.p1 - UNLOAD.p0), 0, 1) * 3;
+  const placeFork = (f, c) => { f.obj.position.copy(c.fk); f.carriage.position.y = 0.1 + c.lift; };
+  // loading at A: pallet k goes staging → slot k
+  {
+    const k = Math.min(2, Math.floor(lt)), t = lt >= 3 ? 1 : lt - k;
+    const from = docks.A.stage[k].clone(), to = trailerSlotWorld(k);
+    const c = forkCycle(t, from, to, true);
+    placeFork(fA, c);
+    for (let i = 0; i < 3; i++) {
+      const pl = pallets[i];
+      pl.rotation.set(0, Math.PI / 2, 0);
+      if (p < LOAD.p0 || (i > k && lt < 3)) pl.position.copy(docks.A.stage[i]);
+      else if (i === k && lt < 3 && c.carry) pl.position.copy(c.fk).add(V3(0, fA.carriage.position.y - 0.13, PALLET_OFF));
+      else { pl.position.copy(trailerSlotWorld(i)); pl.rotation.y = rig.trailer.rotation.y; }
+    }
+  }
+  // unloading at B: pallet (2-k) goes slot → staging
+  {
+    const k = Math.min(2, Math.floor(ut)), t = ut >= 3 ? 1 : ut - k, i = 2 - k;
+    const from = docks.B.stage[i].clone(), to = trailerSlotWorld(i);
+    const c = forkCycle(t, from, to, false);
+    placeFork(fB, c);
+    if (p >= UNLOAD.p0) {
+      for (let j = 0; j < 3; j++) {
+        const kj = 2 - j, pl = pallets[j];
+        if (ut >= 3 || kj < k) { pl.position.copy(docks.B.stage[j]); pl.rotation.set(0, Math.PI / 2, 0); }
+        else if (kj === k && c.carry && t >= 0.45) { pl.position.copy(c.fk).add(V3(0, fB.carriage.position.y - 0.13, PALLET_OFF)); pl.rotation.set(0, Math.PI / 2, 0); }
+      }
+    }
+  }
+  if (p < LOAD.p0) { fA.obj.position.copy(docks.A.stage[0]).add(V3(0, 0, -PALLET_OFF - 1.6)); fA.carriage.position.y = 0.1; }
+
+  // lights follow the action
+  const focus = pose.K.clone();
+  const inA = p > 0.16 && p < 0.39, inB = p > 0.64 && p < 0.845;
+  const dockX = inB ? -936 : -176;
+  dockLights[0].position.set(dockX, 9, -70); dockLights[1].position.set(dockX + 6, 8, -86);
+  dockLights.forEach((l, i) => (l.intensity = inA || inB ? (i ? 150 : 250) : 0));
+  dockSpot.position.set(dockX + 2, 6.3, -61); dockSpot.target.position.set(dockX, 0, -48); dockSpot.intensity = inA || inB ? 650 : 0;
+  assignLampLights(camera.position.clone().lerp(focus, 0.6));
+  moon.position.copy(focus).add(V3(-30, 60, 24)); moon.target.position.copy(focus);
+
+  // 24/7 chapter: warm cab glow + soft pulse in the glass
+  const night = sstep(0.54, 0.562, p) * (1 - sstep(0.62, 0.643, p));
+  world.cabGlow.intensity = night * 18 * (0.75 + 0.25 * Math.sin(time * 5));
+  MAT.glass.emissive.setRGB(0.25 * night, 0.11 * night, 0.03 * night);
+  // hazards blink once when the intro truck stops
+  const blink = intro.blink > 0 ? (Math.sin(time * 14) > 0 ? 1.6 : 0.4) : 1;
+  MAT.marker_amber.emissiveIntensity = 9 * blink;
+  if (intro.blink > 0) intro.blink -= dt;
+
+  // oncoming traffic on the eastbound lanes (time based)
+  for (const tf of traffic) {
+    const x = -2300 + ((time * 26 + tf.off) % 2700);
+    tf.tl.position.set(x, 0, 5.6); tf.tl.rotation.y = 0;
+    tf.tr.position.set(x + KP, TRACTOR_Y, 5.6); tf.tr.rotation.y = 0;
+  }
+
+  // camera
+  let target = cameraFor(p, rig);
+  if (introRunning && p < 0.002) {
+    const a = keyPose(INTRO_CAM, rig), b = keyPose(SHOTS[0].A, rig);
+    const u = inOut(sstep(0.0, 1.0, intro.t));
+    target = { ...target, o: a.o.lerp(b.o, u), l: a.l.lerp(b.l, u), fov: SHOTS[0].fov[0], roll: 0 };
+  }
+  mouse.x += (mouse.tx - mouse.x) * (1 - Math.exp(-dt * 3)); mouse.y += (mouse.ty - mouse.y) * (1 - Math.exp(-dt * 3));
+  // hard cut when the edit moves to a new shot; inside a shot only a light damping against scroll jitter
+  const cut = target.shot !== lastShot; lastShot = target.shot;
+  const k = firstFrame || cut ? 1 : 1 - Math.exp(-dt * 10);
+  camPos.lerp(target.o, k); camLook.lerp(target.l, k);
+  firstFrame = false;
+  camera.position.copy(camPos);
+  const shake = REDUCED ? 0 : target.shot.shake || 0;
+  if (shake) camera.position.add(V3(Math.sin(time * 23.1) + Math.sin(time * 37.7) * 0.5, Math.sin(time * 29.3) + Math.sin(time * 51.9) * 0.4, 0).multiplyScalar(shake * 0.6));
+  camera.lookAt(camLook);
+  if (target.roll) camera.rotateZ(target.roll);
+  const fov = lensFor(target.fov);
+  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = fov; camera.updateProjectionMatrix(); }
+  if (!REDUCED) { camera.translateX(mouse.x * 0.25); camera.translateY(mouse.y * 0.12); }
+  sky.position.copy(camera.position);
+  updateStreaks();
+  updateWet();
+  lensPass.uniforms.uTime.value = time;
+  updateRain(dt);
+  const beacon = 0.5 + 0.5 * Math.sin(time * 9);
+  const coneK = lastShot && lastShot.cones !== undefined ? lastShot.cones : 1;
+  headCones.forEach((c) => (c.material.uniforms.uI.value = ((p > 0.17 && p < 0.378) || (p > 0.645 && p < 0.835) ? 0.35 : 1) * coneK));
+  void beacon;
+}
+
+function quantize(p) {
+  const keys = [0, 0.13, 0.2, 0.32, 0.47, 0.58, 0.67, 0.75, 0.9, 1];
+  return keys.reduce((a, b) => (Math.abs(b - p) < Math.abs(a - p) ? b : a), 0);
+}
+
+/* ------------------------------------------------------------------ loop */
+const clock = new THREE.Clock();
+let raf = 0;
+// once the solid sections (positions, FAQ, form, footer) cover the scene, it only shows through a 95% scrim:
+// render it at half rate there, so scrolling and typing in the form stay smooth on weaker machines
+let covered = false, skipFrame = false;
+// frame pacing: when the GPU cannot hold ~45 fps at this resolution, draw fewer pixels (never below 1×)
+let frameEma = 1 / 60, slowFor = 0, warmup = 2;
+function pace(raw) {
+  if (covered || raw > 0.25) return;
+  if (warmup > 0) { warmup -= raw; return; }
+  frameEma += (raw - frameEma) * 0.05;
+  slowFor = frameEma > 1 / 45 ? slowFor + raw : 0;
+  const pr = renderer.getPixelRatio();
+  if (slowFor > 1.5 && pr > 1) {
+    const next = Math.max(1, pr - 0.25);
+    renderer.setPixelRatio(next); composer.setPixelRatio(next);
+    slowFor = 0; frameEma = 1 / 60; warmup = 1;
+  }
+}
+function frame() {
+  raf = requestAnimationFrame(frame);
+  if (covered && (skipFrame = !skipFrame)) return;
+  const raw = clock.getDelta();
+  pace(raw);
+  const dt = Math.min(raw, 0.05);
+  const time = clock.elapsedTime;
+  if (intro.active && intro.t < 1) {
+    intro.t = Math.min(1, intro.t + dt / 7.5);
+    if (intro.t >= 1) { intro.active = false; intro.blink = 1.2; }
+  }
+  update(dt, time);
+  composer.render();
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelAnimationFrame(raf); else { clock.getDelta(); frame(); } });
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight);
+  lensPass.uniforms.uRes.value.set(innerWidth, innerHeight);
+  if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5), Math.round(innerHeight * 0.5));
+});
+addEventListener('pointermove', (e) => { mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
+
+/* ------------------------------------------------------------------ UI: loader, intro text, scroll, form */
+function splitChars() {
+  document.querySelectorAll('[data-split]').forEach((el) => {
+    const text = el.textContent; el.textContent = '';
+    el.setAttribute('aria-label', text);
+    // letters are grouped per word so lines only break between words
+    text.split(' ').forEach((word, wi) => {
+      if (wi) el.appendChild(document.createTextNode(' '));
+      const w = document.createElement('span'); w.className = 'word'; w.setAttribute('aria-hidden', 'true');
+      for (const ch of word) { const s = document.createElement('span'); s.className = 'ch'; s.textContent = ch; w.appendChild(s); }
+      el.appendChild(w);
+    });
+  });
+}
+splitChars();
+function fitGradientLetters() {
+  document.querySelectorAll('.h-fire').forEach((el) => {
+    const box = el.getBoundingClientRect();
+    el.querySelectorAll('.ch').forEach((s) => {
+      const prev = s.style.transform; s.style.transform = 'none';
+      const r = s.getBoundingClientRect(); s.style.transform = prev;
+      s.style.backgroundSize = `${box.width}px ${box.height}px`;
+      s.style.backgroundPosition = `${box.left - r.left}px ${box.top - r.top}px`;
+    });
+  });
+}
+fitGradientLetters();
+document.fonts?.ready.then(fitGradientLetters);
+addEventListener('resize', fitGradientLetters);
+
+gsap.registerPlugin(ScrollTrigger);
+
+/* inertial smooth scrolling (wheel/trackpad); touch keeps the native momentum scroll */
+let lenis = null;
+if (!REDUCED) {
+  lenis = new Lenis({ lerp: 0.07, wheelMultiplier: 0.85, smoothWheel: true, syncTouch: false });
+  lenis.on('scroll', ScrollTrigger.update);
+  gsap.ticker.add((t) => lenis.raf(t * 1000));
+  gsap.ticker.lagSmoothing(0);
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a || a.getAttribute('href').length < 2) return;
+    const target = document.querySelector(a.getAttribute('href'));
+    if (!target) return;
+    e.preventDefault();
+    lenis.scrollTo(target, { duration: 2.4, easing: (x) => 1 - Math.pow(1 - x, 4) });
+  });
+}
+
+function setupScroll() {
+  const story = document.getElementById('story');
+  const chapters = [...document.querySelectorAll('.chapter')];
+  // chapter heights (story = 12 viewport heights, 11 on phones) are set in landing.css from data-range
+  let skipping = false;
+  ScrollTrigger.create({
+    trigger: story, start: 'top bottom', end: 'bottom bottom',
+    onUpdate: (self) => {
+      pTarget = self.progress;
+      if (!skipping && intro.t < 1 && self.progress > 0.004) { skipping = true; gsap.to(intro, { t: 1, duration: 1.4, ease: 'power2.inOut', onComplete: () => (intro.active = false) }); }
+    },
+  });
+  ScrollTrigger.create({ start: 0, end: 'max', onUpdate: (self) => gsap.set('#progress', { scaleX: self.progress }) });
+  ScrollTrigger.create({ start: 40, end: 'max', onToggle: (self) => document.getElementById('topbar').classList.toggle('solid', self.isActive) });
+  ScrollTrigger.create({ trigger: '.after', start: 'top -60%', end: 'max', onToggle: (self) => (covered = self.isActive) });
+
+  if (!REDUCED) {
+    chapters.forEach((c) => {
+      const items = c.querySelectorAll('.panel > *');
+      // finish fading out while the sticky panel is still pinned (it unpins at "bottom bottom")
+      gsap.timeline({ scrollTrigger: { trigger: c, start: 'top 70%', end: 'bottom 105%', scrub: 1 } })
+        .fromTo(items, { y: 60, opacity: 0, filter: 'blur(6px)' }, { y: 0, opacity: 1, filter: 'blur(0px)', stagger: 0.04, duration: 0.18, ease: 'power3.out' })
+        .to(items, { opacity: 1, duration: 0.64 })
+        .to(items, { y: -40, opacity: 0, stagger: 0.02, duration: 0.18, ease: 'power2.in' });
+    });
+    gsap.from('.apply-copy > *, .form', { y: 50, opacity: 0, stagger: 0.08, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: '.apply', start: 'top 70%' } });
+    // stat counters (94%, 300+, $2.20+ …)
+    document.querySelectorAll('[data-count]').forEach((el) => {
+      const to = parseFloat(el.dataset.count), dec = +(el.dataset.dec || 0), pre = el.dataset.prefix || '', suf = el.dataset.suffix || '';
+      const o = { v: 0 };
+      gsap.to(o, { v: to, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: el, start: 'top 85%' }, onUpdate: () => (el.textContent = pre + o.v.toFixed(dec) + suf) });
+    });
+  }
+}
+
+function introText() {
+  const tl = gsap.timeline();
+  if (REDUCED) { gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 1 }); return; }
+  gsap.set('.hero h1 .ch', { yPercent: 115, opacity: 0, rotate: 8 });
+  gsap.set('.hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 0, y: 18 });
+  tl.to('.h-white .ch', { yPercent: 0, opacity: 1, rotate: 0, stagger: 0.045, duration: 1.0, ease: 'expo.out' }, 3.2)
+    .to('.h-fire .ch', { yPercent: 0, opacity: 1, rotate: 0, stagger: 0.035, duration: 1.0, ease: 'expo.out' }, 3.5)
+    .to('.hero-tag', { opacity: 1, y: 0, duration: 0.9, ease: 'expo.out' }, 4.2)
+    .to('.hero-cta, .topbar', { opacity: 1, y: 0, duration: 1, ease: 'expo.out', stagger: 0.1 }, 5.2)
+    .to('.scroll-cue', { opacity: 1, y: 0, duration: 1 }, 7);
+}
+
+/* ------------------------------------------------------------------ boot */
+function loadImg(src) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; }); }
+const loaderFill = document.getElementById('loaderFill'), loaderPct = document.getElementById('loaderPct');
+async function run() {
+  const [color, mark] = await Promise.all([loadImg(ASSETS + 'logo-color.png'), loadImg(ASSETS + 'mark.png'), document.fonts?.ready]);
+  const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
+  const loader = new GLTFLoader().setDRACOLoader(draco);
+  const prog = { a: [0, 1], b: [0, 1] };
+  const onProg = (k) => (e) => {
+    prog[k] = [e.loaded, e.total || e.loaded * 2];
+    const pct = Math.round(((prog.a[0] + prog.b[0]) / (prog.a[1] + prog.b[1])) * 100);
+    loaderFill.style.transform = `scaleX(${pct / 100})`; loaderPct.textContent = pct;
+  };
+  const [gltf, tractorGltf] = await Promise.all([
+    loader.loadAsync(ASSETS + 'wildfire.glb', onProg('a')),
+    loader.loadAsync(ASSETS + 'tractor.glb', onProg('b')),
+    Promise.all(texReady),
+    envReady,
+  ]);
+  draco.dispose();
+  assemble(gltf, tractorGltf, { color, mark });
+  setupScroll();
+  const skipIntro = REDUCED || scrollY > 40;
+  if (skipIntro) intro.t = 1; else intro.active = true;
+  update(0.016, 0);
+  // compile every shader before the loader lifts (in parallel where the browser supports it), so the first
+  // seconds of the intro do not stutter
+  await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+  composer.render();
+  document.getElementById('loader').classList.add('done');
+  introText();
+  if (skipIntro) gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 1, yPercent: 0, y: 0, rotate: 0 });
+  clock.getDelta();
+  frame();
+}
+
+let booted = false;
+export function boot() {
+  if (booted) return;
+  booted = true;
+  run().catch((err) => {
+    console.error(err);
+    document.getElementById('loader').classList.add('done');
+    gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar', { opacity: 1 });
+  });
+}
+
+if (DEBUG) window.__wf = {
+  setP: (p) => { pTarget = pStory = p; intro.t = 1; },
+  // render one story point synchronously (works while the tab is throttled in the background)
+  snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
+  get p() { return pStory; }, get dpr() { return renderer.getPixelRatio(); }, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
+};
