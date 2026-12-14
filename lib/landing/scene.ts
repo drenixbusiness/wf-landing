@@ -14,6 +14,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { TAARenderPass } from 'three/addons/postprocessing/TAARenderPass.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -74,7 +75,16 @@ camera.position.set(150, 24, 26);
 // the composer's targets (the 3D scene) use the render scale; its last pass draws to the full-resolution canvas
 const composer = new EffectComposer(renderer);
 composer.setPixelRatio(renderScale);
-composer.addPass(new RenderPass(scene, camera));
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+// still frames: draws the scene with the camera jittered by a fraction of a pixel and averages 32 samples (see
+// "still" below); three's pass, plus the resize of its hold target that it leaves out
+class StillPass extends TAARenderPass {
+  setSize(w, h) { super.setSize(w, h); if (this.holdRenderTarget) this.holdRenderTarget.setSize(w, h); }
+}
+const stillPass = new StillPass(scene, camera);
+stillPass.enabled = false;
+composer.addPass(stillPass);
 // bloom only on real light sources (HDR values well above white), not on lit paint or concrete
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.27, 0.32, 1.6);
 composer.addPass(bloom);
@@ -478,28 +488,8 @@ scene.add(moon, moon.target);
   scene.add(new THREE.Points(pg, starMat));
 })();
 
-/* ------------------------------------------------------------------ rain */
-let rain = null;
-if (!MOBILE && !REDUCED) {
-  const N = 2400, pos = new Float32Array(N * 6), r = rand(9);
-  for (let i = 0; i < N; i++) {
-    const x = (r() - 0.5) * 70, y = r() * 40, z = (r() - 0.5) * 70;
-    pos.set([x, y, z, x + 0.06, y + 0.9, z + 0.02], i * 6);
-  }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  rain = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x9fb4dc, transparent: true, opacity: 0.22, depthWrite: false }));
-  rain.frustumCulled = false; scene.add(rain);
-}
-function updateRain(dt) {
-  if (!rain) return;
-  const a = rain.geometry.attributes.position.array;
-  for (let i = 0; i < a.length; i += 6) {
-    a[i + 1] -= dt * 24; a[i + 4] -= dt * 24;
-    if (a[i + 1] < -2) { a[i + 1] += 40; a[i + 4] += 40; }
-  }
-  rain.geometry.attributes.position.needsUpdate = true;
-  rain.position.set(camera.position.x, camera.position.y - 14, camera.position.z);
-}
+/* (no falling rain: its 2,400 one-pixel lines shimmered with jagged edges and kept the view from ever being still;
+   the wet asphalt, puddle streaks and lamp haze carry the rainy night) */
 
 /* ------------------------------------------------------------------ warehouses */
 const DOCK_Z = -62, DOCK_H = 1.25;
@@ -905,9 +895,12 @@ function useLodTractors(gltf) {
   for (const tr of lod.tractors) tr.traverse((m) => {
     if (!m.isMesh) return;
     const g = geo.get(dynName(m) + '|' + (lod.swap.get(m.material) || m.material).uuid);
-    if (g) m.geometry = g;
+    if (g) { detailSwaps.push({ mesh: m, full: m.geometry, lite: g }); m.geometry = g; }
   });
 }
+// meshes the lower tiers draw simplified; a still frame draws them in full again (cost does not matter there)
+const detailSwaps = [];
+function fullDetail(on) { for (const d of detailSwaps) d.mesh.geometry = on ? d.full : d.lite; }
 // detail nobody can see, dropped on every tier: background cab interiors are hidden behind opaque tinted glass, and
 // the parked, docked and oncoming trailers stay closed (their cargo instances are only the hero trailer's business)
 function hideUnseen() {
@@ -1007,7 +1000,7 @@ function assemble(gltf, tractorGltf, imgs) {
 /* ------------------------------------------------------------------ per-frame state */
 let pStory = 0, pTarget = 0, intro = { t: REDUCED ? 1 : 0, active: false };
 const camPos = V3(), camLook = V3(), mouse = { x: 0, y: 0, tx: 0, ty: 0 };
-let firstFrame = true, lastShot = null;
+let firstFrame = true, lastShot = null, storyMotion = 0, lastTarget = 0, targetAge = 0;
 
 const night = (p) => sstep(0.54, 0.562, p) * (1 - sstep(0.62, 0.643, p));
 let lightState = '';
@@ -1029,8 +1022,11 @@ async function precompileLightStates() {
 function update(dt, time) {
   if (!world.ready) return;
   // story progress, smoothed
-  // the truck follows the scroll with a soft lag, and never jumps more than a sliver of story per second
-  const step = (pTarget - pStory) * (1 - Math.exp(-dt * 2.4));
+  // the truck follows the scroll with a soft lag, and never jumps more than a sliver of story per second; once the
+  // scrolling has stopped for a moment the last stretch settles faster, so the view comes to rest (and turns into a
+  // sharp still frame) within about a second instead of easing out for several
+  if (pTarget !== lastTarget) { lastTarget = pTarget; targetAge = 0; } else targetAge += dt;
+  const step = (pTarget - pStory) * (1 - Math.exp(-dt * (targetAge > 0.15 ? 6 : 2.4)));
   pStory += clamp(step, -0.06 * dt * 4, 0.06 * dt * 4);
   if (Math.abs(pTarget - pStory) < 1e-5) pStory = pTarget;
   let p = pStory;
@@ -1119,24 +1115,31 @@ function update(dt, time) {
     target.o = a.o.lerp(b.o, u); target.l = a.l.lerp(b.l, u); target.fov = SHOTS[0].fov[0]; target.roll = 0;
   }
   mouse.x += (mouse.tx - mouse.x) * (1 - Math.exp(-dt * 3)); mouse.y += (mouse.ty - mouse.y) * (1 - Math.exp(-dt * 3));
+  // the easings end exactly on their targets (below a hair's breadth), so a view at rest is truly still (see "still")
+  if (Math.abs(mouse.tx - mouse.x) < 5e-3) mouse.x = mouse.tx; // ≤1.25 mm of parallax: a fraction of a pixel
+  if (Math.abs(mouse.ty - mouse.y) < 5e-3) mouse.y = mouse.ty;
   // hard cut when the edit moves to a new shot; inside a shot only a light damping against scroll jitter
   const cut = target.shot !== lastShot; lastShot = target.shot;
   const k = firstFrame || cut ? 1 : 1 - Math.exp(-dt * 10);
   camPos.lerp(target.o, k); camLook.lerp(target.l, k);
+  if (camPos.distanceToSquared(target.o) < 1e-4) camPos.copy(target.o);
+  if (camLook.distanceToSquared(target.l) < 1e-4) camLook.copy(target.l);
   firstFrame = false;
   camera.position.copy(camPos);
-  const shake = REDUCED ? 0 : target.shot.shake || 0;
+  // vehicle-mounted shots shake while the rig drives (the story moves) and settle when the scrolling stops
+  storyMotion += ((targetAge < 0.15 || introRunning ? 1 : 0) - storyMotion) * (1 - Math.exp(-dt * 8));
+  if (storyMotion < 1e-3) storyMotion = 0;
+  const shake = REDUCED ? 0 : (target.shot.shake || 0) * storyMotion;
   if (shake) camera.position.add(_shake.set(Math.sin(time * 23.1) + Math.sin(time * 37.7) * 0.5, Math.sin(time * 29.3) + Math.sin(time * 51.9) * 0.4, 0).multiplyScalar(shake * 0.6));
   camera.lookAt(camLook);
   if (target.roll) camera.rotateZ(target.roll);
   const fov = lensFor(target.fov);
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = fov; camera.updateProjectionMatrix(); }
-  if (!REDUCED) { camera.translateX(mouse.x * 0.25); camera.translateY(mouse.y * 0.12); }
+  if (parallax()) { camera.translateX(mouse.x * 0.25); camera.translateY(mouse.y * 0.12); }
   sky.position.copy(camera.position);
   updateStreaks();
   updateWet();
   lensPass.uniforms.uTime.value = time;
-  updateRain(dt);
   const coneK = lastShot && lastShot.cones !== undefined ? lastShot.cones : 1;
   const coneI = ((p > 0.17 && p < 0.378) || (p > 0.645 && p < 0.835) ? 0.35 : 1) * coneK;
   for (const c of headCones) c.material.uniforms.uI.value = coneI;
@@ -1189,6 +1192,7 @@ function setTier(t) {
       const g = im.geometry; if ((g.index ? g.index.count : g.attributes.position.count) / 3 <= 12) continue;
       g.computeBoundingBox(); const b = g.boundingBox, size = b.getSize(V3()), c = b.getCenter(V3());
       im.geometry = new THREE.BoxGeometry(size.x, size.y, size.z).translate(c.x, c.y, c.z);
+      detailSwaps.push({ mesh: im, full: g, lite: im.geometry });
     }
     allMaterials((m) => (m.needsUpdate = true));
     lensPass.material.defines.NO_FRINGE = ''; lensPass.material.needsUpdate = true; // one texture read, not three
@@ -1301,10 +1305,53 @@ function pace(raw, time) {
     fastFor = 0; lastRaise = time; warmup = 0.3;
   }
 }
+/* ------------------------------------------------------------------ still
+   While nothing moves (no scrolling, the pointer at rest, the intro over), the view is refined: the same frame is
+   drawn again at the screen's full resolution with the full-detail models, the camera jittered by a fraction of a
+   pixel each time, and 32 samples are averaged (about half a second to a second). A still image is then
+   anti-aliased and sharp on any GPU, whatever render scale the pacer needs while things move; after that nothing is
+   drawn until something moves again. Time-based motion (the oncoming traffic, the cab glow) pauses meanwhile. */
+const STILL_AFTER = 3; // identical frames in a row before refining
+const REFINE_SCALE = Math.min(NATIVE, MOBILE ? 1.5 : 2);
+let stillFrames = 0, refining = false, refined = false, liveScale = renderScale, liveAutoShadow = true;
+let _lastFov = 0, _lastP = -1, _stillP = 0, _stillTx = 0, _stillTy = 0;
+const _lastView = new THREE.Matrix4();
+// true when this frame's view is exactly the last one and nothing is easing towards a new one
+function viewSettled() {
+  const same = camera.matrixWorld.equals(_lastView) && camera.fov === _lastFov && pStory === _lastP;
+  _lastView.copy(camera.matrixWorld); _lastFov = camera.fov; _lastP = pStory;
+  return same && pTarget === pStory && !intro.active && intro.t >= 1 && intro.blink <= 0 && storyMotion === 0 && mouse.x === mouse.tx && mouse.y === mouse.ty;
+}
+function beginRefine() {
+  refining = true; refined = false;
+  _stillP = pTarget; _stillTx = mouse.tx; _stillTy = mouse.ty;
+  liveScale = renderScale;
+  fullDetail(true);
+  setScale(REFINE_SCALE);
+  fxaaPass.enabled = false; lensPass.uniforms.uSharp.value = 0; // the 32 samples are the anti-aliasing; nothing to scale up
+  liveAutoShadow = renderer.shadowMap.autoUpdate; renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true;
+  renderPass.enabled = false; stillPass.enabled = true; stillPass.accumulate = true; stillPass.accumulateIndex = -1;
+}
+function endRefine() {
+  refining = false; refined = false; stillFrames = 0;
+  stillPass.enabled = false; stillPass.accumulate = false; renderPass.enabled = true;
+  renderer.shadowMap.autoUpdate = liveAutoShadow; renderer.shadowMap.needsUpdate = true;
+  fullDetail(false);
+  setScale(liveScale);
+  // the pacers start over at the live scale: GPU queries in flight measured still frames, and so did frame gaps
+  gpuSkip = gpuPending.length; gpuSum = gpuN = 0; lastScaleChange = clock.elapsedTime; warmup = 0.3;
+}
 function frame() {
   raf = requestAnimationFrame(frame);
   if (covered) return;
   const raw = clock.getDelta();
+  if (refining) {
+    if (pTarget === _stillP && mouse.tx === _stillTx && mouse.ty === _stillTy) {
+      if (!refined) { composer.render(); refined = stillPass.accumulateIndex >= 32; }
+      return;
+    }
+    endRefine();
+  }
   if (timerExt) gpuPoll();
   if (gpuLive) paceGpu(clock.elapsedTime); else pace(raw, clock.elapsedTime);
   // tier 0 refreshes the shadow map every other frame
@@ -1319,15 +1366,20 @@ function frame() {
   const q = gpuBegin();
   composer.render();
   gpuEnd(q);
+  if (viewSettled()) { if (++stillFrames >= STILL_AFTER) beginRefine(); } else stillFrames = 0;
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelAnimationFrame(raf); else { clock.getDelta(); frame(); } });
 addEventListener('resize', () => {
+  if (refining) endRefine();
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight);
   lensPass.uniforms.uRes.value.set(innerWidth, innerHeight); syncScale();
   if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, renderScale)), Math.round(innerHeight * 0.5 * Math.min(1, renderScale)));
 });
-addEventListener('pointermove', (e) => { mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
+// pointer parallax only on the top tier: elsewhere every move of the mouse would leave the sharp still frame for the
+// lower live render scale, and the picture would keep switching between the two while the visitor reads
+const parallax = () => !REDUCED && tier === 2;
+addEventListener('pointermove', (e) => { if (!parallax()) return; mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
 
 /* ------------------------------------------------------------------ UI: loader, intro text, scroll, form */
 function splitChars() {
@@ -1481,5 +1533,5 @@ if (DEBUG) window.__wf = {
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
   snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
-  get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, fxaaPass, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
+  get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get still() { return refining ? (refined ? 'done' : 'refining ' + stillPass.accumulateIndex) : 'live'; }, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, fxaaPass, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };
