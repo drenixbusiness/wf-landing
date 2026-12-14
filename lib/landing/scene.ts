@@ -13,6 +13,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -38,12 +39,15 @@ const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const canvas = document.getElementById('scene');
 // no MSAA on the canvas: the scene is drawn into the composer's targets, so canvas multisampling only cost bandwidth
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-// render scale: the design's sharpness on strong GPUs; lowered by the boot benchmark and the frame pacer when a
-// GPU cannot hold 60 fps (see "quality" below)
+// The canvas always has the screen's own resolution (capped at 2x), so edges, logos and grain land on real screen
+// pixels. Only the 3D scene is drawn at the render scale (the design's sharpness on strong GPUs; lowered by the boot
+// benchmark and the pacer when a GPU cannot hold 60 fps, see "quality" below), and the last pass scales it up with
+// FXAA + contrast-adaptive sharpening, instead of the browser stretching a small canvas (which looked blurry).
+const NATIVE = Math.min(devicePixelRatio || 1, 2);
 const MAX_SCALE = Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75);
 const MIN_SCALE = 0.45;
 let renderScale = MAX_SCALE;
-renderer.setPixelRatio(renderScale);
+renderer.setPixelRatio(NATIVE);
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.95;
@@ -55,25 +59,47 @@ scene.fog = new THREE.FogExp2(0x070e22, 0.0036);
 const camera = new THREE.PerspectiveCamera(MOBILE ? 50 : 36, innerWidth / innerHeight, 0.1, 4000);
 camera.position.set(150, 24, 26);
 
+// the composer's targets (the 3D scene) use the render scale; its last pass draws to the full-resolution canvas
 const composer = new EffectComposer(renderer);
+composer.setPixelRatio(renderScale);
 composer.addPass(new RenderPass(scene, camera));
 // bloom only on real light sources (HDR values well above white), not on lit paint or concrete
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.27, 0.32, 1.6);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
-// camera finish, in display space: soft vignette, a hint of lens fringing at the edges, fine film grain
+// below screen resolution, FXAA smooths the edges before they are scaled up (MSAA costs too much on the GPUs that
+// need a lower scale); off when the scene is supersampled
+const fxaaPass = new ShaderPass(FXAAShader);
+composer.addPass(fxaaPass);
+// camera finish, at screen resolution: scale-up with sharpening, soft vignette, a hint of lens fringing at the edges,
+// fine film grain
 const lensPass = new ShaderPass({
-  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(innerWidth, innerHeight) } },
+  uniforms: {
+    tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(innerWidth, innerHeight) },
+    uTexel: { value: new THREE.Vector2() }, uSharp: { value: 0 },
+  },
   vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
-  fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; uniform vec2 uTexel; uniform float uSharp;
+    varying vec2 vUv;
     float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
     void main(){
       vec2 c = vUv - 0.5; float r2 = dot(c, c);
+      vec3 e = texture2D(tDiffuse, vUv).rgb;
+      vec3 col = e;
+      if (uSharp > 0.0) {
+        // scale-up sharpening after AMD FidelityFX CAS: the cross of neighbouring scene texels, weighted by the
+        // pixel's contrast headroom, so flat areas and hard edges get less (no halos, no boosted noise)
+        vec3 b = texture2D(tDiffuse, vUv - vec2(0.0, uTexel.y)).rgb, h = texture2D(tDiffuse, vUv + vec2(0.0, uTexel.y)).rgb;
+        vec3 d = texture2D(tDiffuse, vUv - vec2(uTexel.x, 0.0)).rgb, f = texture2D(tDiffuse, vUv + vec2(uTexel.x, 0.0)).rgb;
+        vec3 mn = min(e, min(min(b, h), min(d, f))), mx = max(e, max(max(b, h), max(d, f)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+        vec3 w = amp * (-1.0 / mix(8.0, 5.0, uSharp));
+        col = clamp((e + (b + h + d + f) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+      }
+      #ifndef NO_FRINGE
       vec2 off = c * r2 * 0.006;
-      #ifdef NO_FRINGE
-      vec3 col = texture2D(tDiffuse, vUv).rgb;
-      #else
-      vec3 col = vec3(texture2D(tDiffuse, vUv + off).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - off).b);
+      col.r += texture2D(tDiffuse, vUv + off).r - e.r;
+      col.b += texture2D(tDiffuse, vUv - off).b - e.b;
       #endif
       float vig = smoothstep(0.85, 0.18, length(c * vec2(1.0, 1.25)));
       col *= mix(0.58, 1.0, vig);
@@ -84,6 +110,19 @@ const lensPass = new ShaderPass({
     }`,
 });
 composer.addPass(lensPass);
+// the horizon lights are points sized in pixels of the scene target: kept at the design's 2.2 screen px
+let starMat = null;
+// everything that follows the render scale: texel size for FXAA and sharpening, sharpening strength, star size
+function syncScale() {
+  const w = Math.max(1, Math.floor(innerWidth * renderScale)), h = Math.max(1, Math.floor(innerHeight * renderScale));
+  const ratio = renderScale / NATIVE;
+  lensPass.uniforms.uTexel.value.set(1 / w, 1 / h);
+  lensPass.uniforms.uSharp.value = ratio >= 1.15 ? 0 : clamp((1.15 - ratio) / 0.6, 0.05, 1);
+  fxaaPass.enabled = ratio < 1.15;
+  fxaaPass.uniforms.resolution.value.set(1 / w, 1 / h);
+  if (starMat) starMat.size = (2.2 * renderScale) / NATIVE;
+}
+syncScale();
 
 /* ------------------------------------------------------------------ sky + env */
 const skyFrag = `
@@ -416,7 +455,8 @@ scene.add(moon, moon.target);
   const pg = new THREE.BufferGeometry();
   pg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
   pg.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
-  scene.add(new THREE.Points(pg, new THREE.PointsMaterial({ size: 2.2, sizeAttenuation: false, vertexColors: true, fog: false, transparent: true, opacity: 0.85 })));
+  starMat = new THREE.PointsMaterial({ size: (2.2 * renderScale) / NATIVE, sizeAttenuation: false, vertexColors: true, fog: false, transparent: true, opacity: 0.85 });
+  scene.add(new THREE.Points(pg, starMat));
 })();
 
 /* ------------------------------------------------------------------ rain */
@@ -1074,7 +1114,7 @@ let tier = 2, scaleCap = MAX_SCALE, frameNo = 0;
 const gl = renderer.getContext(), _px = new Uint8Array(4);
 function setScale(s) {
   renderScale = s;
-  renderer.setPixelRatio(s); composer.setPixelRatio(s);
+  composer.setPixelRatio(s); syncScale();
   if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, s)), Math.round(innerHeight * 0.5 * Math.min(1, s)));
 }
 function allMaterials(fn) { scene.traverse((o) => o.material && (Array.isArray(o.material) ? o.material : [o.material]).forEach(fn)); }
@@ -1144,20 +1184,67 @@ async function pickQuality() {
     await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
   }
 }
-// runtime pacing: if frames run slower than ~52 fps for a moment, draw fewer pixels; after a few seconds of
-// smooth frames, go back up (never above what the benchmark found)
-let frameEma = 1 / 60, slowFor = 0, fastFor = 0, warmup = 2, lastRaise = -10;
+/* GPU timing. Where the browser exposes it (Chrome and Edge on desktop), the pacer reads how long the GPU really
+   spends on each frame and steers the scale by that. Frame gaps also grow with main-thread work (loading, scrolling,
+   garbage collection); read as a slow GPU, they used to cost resolution that never came back. Browsers without the
+   extension (or while its first results are pending) keep the frame-gap pacer below. */
+// ?debug&notimer tests the frame-gap pacer in a browser that has the extension
+const timerExt = DEBUG && new URLSearchParams(location.search).has('notimer') ? null : gl.getExtension('EXT_disjoint_timer_query_webgl2');
+const gpuFree = [], gpuPending = [];
+let gpuLive = false, gpuSum = 0, gpuN = 0, gpuSkip = 0, gpuFrameMs = 0, lastScaleChange = 0;
+function gpuBegin() {
+  if (!timerExt || gpuPending.length > 4) return null;
+  const q = gpuFree.pop() || gl.createQuery();
+  gl.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
+  return q;
+}
+function gpuEnd(q) { if (q) { gl.endQuery(timerExt.TIME_ELAPSED_EXT); gpuPending.push(q); } }
+function gpuPoll() {
+  if (!gpuPending.length) return;
+  const disjoint = gl.getParameter(timerExt.GPU_DISJOINT_EXT);
+  while (gpuPending.length && gl.getQueryParameter(gpuPending[0], gl.QUERY_RESULT_AVAILABLE)) {
+    const q = gpuPending.shift();
+    const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+    gpuFree.push(q);
+    if (disjoint) continue;
+    gpuLive = true;
+    if (gpuSkip > 0) { gpuSkip--; continue; } // measured at the previous scale
+    gpuSum += ms; gpuN++;
+  }
+}
+// aims the measured GPU time per frame at 85–100 % of the budget, ~0.5 s of frames per decision; pixel cost grows
+// with the square of the scale. Up to the full MAX_SCALE: the GPU's own timing needs no cap from the boot benchmark.
+function paceGpu(time) {
+  if (covered || time < 1.5) { gpuSum = gpuN = 0; return; }
+  if (gpuN < 30) return;
+  const ms = (gpuFrameMs = gpuSum / gpuN);
+  gpuSum = gpuN = 0;
+  let s = renderScale;
+  if (ms > FRAME_BUDGET) s *= clamp(Math.sqrt((FRAME_BUDGET * 0.92) / ms), 0.7, 0.96);
+  else if (ms < FRAME_BUDGET * 0.85 && time - lastScaleChange > 1.5) s *= Math.min(1.25, Math.sqrt((FRAME_BUDGET * 0.92) / ms));
+  s = clamp(s, MIN_SCALE, MAX_SCALE);
+  if (Math.abs(s - renderScale) < renderScale * 0.03) return;
+  setScale(s);
+  lastScaleChange = time; gpuSkip = gpuPending.length;
+}
+// frame-gap pacing: if frames run slower than ~52 fps for a moment, draw fewer pixels; after a few seconds of
+// smooth frames, go back up to what the benchmark found, then keep probing above it (the benchmark runs while the
+// page is still loading and reads low), waiting twice as long after each probe that turned out one step too many
+let frameEma = 1 / 60, slowFor = 0, fastFor = 0, warmup = 2, lastRaise = -10, probeWait = 3;
 function pace(raw, time) {
   if (covered || raw > 0.25) return;
   if (warmup > 0) { warmup -= raw; return; }
   frameEma += (raw - frameEma) * 0.1;
   if (frameEma > 1 / 52) { slowFor += raw; fastFor = 0; } else { fastFor += raw; slowFor = 0; }
   if (slowFor > 0.5 && renderScale > MIN_SCALE) {
-    if (time - lastRaise < 3) scaleCap = renderScale / 1.1; // the last step up was one too many
+    if (time - lastRaise < 3) { scaleCap = renderScale / 1.1; probeWait = Math.min(60, probeWait * 2); } // one too many
     setScale(Math.max(MIN_SCALE, renderScale * 0.85));
     slowFor = 0; frameEma = 1 / 60; warmup = 0.3;
   } else if (fastFor > 4 && renderScale < scaleCap - 0.01) {
     setScale(Math.min(scaleCap, renderScale * 1.1));
+    fastFor = 0; lastRaise = time; warmup = 0.3;
+  } else if (fastFor > probeWait && renderScale < MAX_SCALE - 0.01) {
+    scaleCap = Math.min(MAX_SCALE, renderScale * 1.1); setScale(scaleCap);
     fastFor = 0; lastRaise = time; warmup = 0.3;
   }
 }
@@ -1165,7 +1252,8 @@ function frame() {
   raf = requestAnimationFrame(frame);
   if (covered && (skipFrame = !skipFrame)) return;
   const raw = clock.getDelta();
-  pace(raw, clock.elapsedTime);
+  if (timerExt) gpuPoll();
+  if (gpuLive) paceGpu(clock.elapsedTime); else pace(raw, clock.elapsedTime);
   // tier 0 refreshes the shadow map every other frame
   if (tier === 0) renderer.shadowMap.needsUpdate = (++frameNo & 1) === 0;
   const dt = Math.min(raw, 0.05);
@@ -1175,13 +1263,15 @@ function frame() {
     if (intro.t >= 1) { intro.active = false; intro.blink = 1.2; }
   }
   update(dt, time);
+  const q = gpuBegin();
   composer.render();
+  gpuEnd(q);
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelAnimationFrame(raf); else { clock.getDelta(); frame(); } });
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight);
-  lensPass.uniforms.uRes.value.set(innerWidth, innerHeight);
+  lensPass.uniforms.uRes.value.set(innerWidth, innerHeight); syncScale();
   if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, renderScale)), Math.round(innerHeight * 0.5 * Math.min(1, renderScale)));
 });
 addEventListener('pointermove', (e) => { mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
@@ -1335,5 +1425,5 @@ if (DEBUG) window.__wf = {
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
   snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
-  get p() { return pStory; }, get dpr() { return renderer.getPixelRatio(); }, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
+  get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, fxaaPass, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };
