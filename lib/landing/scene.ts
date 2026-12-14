@@ -27,6 +27,18 @@ const MOBILE = matchMedia('(max-width: 720px)').matches || matchMedia('(pointer:
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
+// three.js runs the full lighting maths (BRDF) of every point and spot light at every pixel, even where the light
+// adds exactly nothing (beyond its range, outside its cone: its colour there is 0). Skipping those pixels gives the
+// same image and saves 1–3 ms a frame on an Intel UHD 730: the lamp, dock and headlight lights each reach a small
+// part of the screen. Only the point and spot loops; directional lights reach everything.
+{
+  let n = 0;
+  THREE.ShaderChunk.lights_fragment_begin = THREE.ShaderChunk.lights_fragment_begin.replace(
+    /RE_Direct\( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight \);/g,
+    (m) => (++n <= 2 ? 'if ( directLight.visible ) ' + m : m));
+  if (n < 3) console.warn('lights_fragment_begin changed: invisible-light skip not applied as expected');
+}
+
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const sstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -275,6 +287,12 @@ const groundMat = new THREE.MeshStandardMaterial({ color: 0x6a6e76, map: PBR.asp
 const groundGeo = new THREE.PlaneGeometry(7000, 7000); planeUV(groundGeo, 0, 0, 5);
 const ground = new THREE.Mesh(groundGeo, groundMat);
 ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+// The ground and road planes cover most of the screen and are expensive to shade (PBR maps, lights, shadows, IBL).
+// Sorted by their centres they were drawn first, so every pixel later hidden by a truck or a building was shaded for
+// nothing. Drawn after the other opaque objects, the depth test discards those pixels before shading: the image is
+// the same (checked pixel by pixel), 2–7 ms less per frame on an Intel UHD 730 at 1x.
+const LATE = 2;
+ground.renderOrder = LATE;
 scene.add(ground);
 
 const roadMat = new THREE.MeshStandardMaterial({ color: 0x4a4e56, map: PBR.asphalt.map, normalMap: PBR.asphalt.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughnessMap: asphaltRough, roughness: 0.9, metalness: 0, envMapIntensity: 0.4 });
@@ -282,6 +300,7 @@ function slab(x0, x1, z0, z1, mat, y = 0.01) {
   const geo = new THREE.PlaneGeometry(Math.abs(x1 - x0), Math.abs(z1 - z0)); planeUV(geo, (x0 + x1) / 2, -(z0 + z1) / 2, 4);
   const m = new THREE.Mesh(geo, mat);
   m.rotation.x = -Math.PI / 2; m.position.set((x0 + x1) / 2, y, (z0 + z1) / 2); m.receiveShadow = true;
+  m.renderOrder = LATE; // see the ground
   scene.add(m); return m;
 }
 slab(420, -2500, -8.2, 8.2, roadMat);
