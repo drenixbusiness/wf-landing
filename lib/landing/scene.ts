@@ -1,9 +1,11 @@
-// @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original.
-// Visitors no longer run it: scripts/render-frames.mjs renders it offline at full quality (`/?debug&full`) into the
-// H.264 frame sequences that lib/landing/story.ts plays. `/?debug` still runs it live, with the quality tiers and
-// frame pacer below. The DOM side (scroll story, intro text, loader) is in ./ui.ts.
+// @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
+// the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
+// the apply form moved to its own page (/apply), allocation-free hot paths, and quality tiers + a frame pacer
+// that hold 60 fps on weaker GPUs (see "quality").
 import * as THREE from 'three';
-import { gsap, initUI, setupScroll as setupUIScroll, introText, showEverything, loaderDone, loaderProgress } from './ui';
+import { gsap } from 'gsap';
+import { ScrollTrigger } from 'gsap/ScrollTrigger';
+import Lenis from 'lenis';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -1184,21 +1186,104 @@ addEventListener('resize', () => {
 });
 addEventListener('pointermove', (e) => { mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
 
-/* ------------------------------------------------------------------ UI (lib/landing/ui.ts) */
-initUI();
-let skipping = false;
-function setupScroll() {
-  setupUIScroll({
-    story: (p) => {
-      pTarget = p;
-      if (!skipping && intro.t < 1 && p > 0.004) { skipping = true; gsap.to(intro, { t: 1, duration: 1.4, ease: 'power2.inOut', onComplete: () => (intro.active = false) }); }
-    },
-    covered: (on) => (covered = on),
+/* ------------------------------------------------------------------ UI: loader, intro text, scroll, form */
+function splitChars() {
+  document.querySelectorAll('[data-split]').forEach((el) => {
+    const text = el.textContent; el.textContent = '';
+    el.setAttribute('aria-label', text);
+    // letters are grouped per word so lines only break between words
+    text.split(' ').forEach((word, wi) => {
+      if (wi) el.appendChild(document.createTextNode(' '));
+      const w = document.createElement('span'); w.className = 'word'; w.setAttribute('aria-hidden', 'true');
+      for (const ch of word) { const s = document.createElement('span'); s.className = 'ch'; s.textContent = ch; w.appendChild(s); }
+      el.appendChild(w);
+    });
   });
+}
+splitChars();
+function fitGradientLetters() {
+  document.querySelectorAll('.h-fire').forEach((el) => {
+    const box = el.getBoundingClientRect();
+    el.querySelectorAll('.ch').forEach((s) => {
+      const prev = s.style.transform; s.style.transform = 'none';
+      const r = s.getBoundingClientRect(); s.style.transform = prev;
+      s.style.backgroundSize = `${box.width}px ${box.height}px`;
+      s.style.backgroundPosition = `${box.left - r.left}px ${box.top - r.top}px`;
+    });
+  });
+}
+fitGradientLetters();
+document.fonts?.ready.then(fitGradientLetters);
+addEventListener('resize', fitGradientLetters);
+
+gsap.registerPlugin(ScrollTrigger);
+
+/* inertial smooth scrolling (wheel/trackpad); touch keeps the native momentum scroll */
+let lenis = null;
+if (!REDUCED) {
+  lenis = new Lenis({ lerp: 0.07, wheelMultiplier: 0.85, smoothWheel: true, syncTouch: false });
+  lenis.on('scroll', ScrollTrigger.update);
+  gsap.ticker.add((t) => lenis.raf(t * 1000));
+  gsap.ticker.lagSmoothing(0);
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a || a.getAttribute('href').length < 2) return;
+    const target = document.querySelector(a.getAttribute('href'));
+    if (!target) return;
+    e.preventDefault();
+    lenis.scrollTo(target, { duration: 2.4, easing: (x) => 1 - Math.pow(1 - x, 4) });
+  });
+}
+
+function setupScroll() {
+  const story = document.getElementById('story');
+  const chapters = [...document.querySelectorAll('.chapter')];
+  // chapter heights (story = 12 viewport heights, 11 on phones) are set in landing.css from data-range
+  let skipping = false;
+  ScrollTrigger.create({
+    trigger: story, start: 'top bottom', end: 'bottom bottom',
+    onUpdate: (self) => {
+      pTarget = self.progress;
+      if (!skipping && intro.t < 1 && self.progress > 0.004) { skipping = true; gsap.to(intro, { t: 1, duration: 1.4, ease: 'power2.inOut', onComplete: () => (intro.active = false) }); }
+    },
+  });
+  ScrollTrigger.create({ start: 0, end: 'max', onUpdate: (self) => gsap.set('#progress', { scaleX: self.progress }) });
+  ScrollTrigger.create({ start: 40, end: 'max', onToggle: (self) => document.getElementById('topbar').classList.toggle('solid', self.isActive) });
+  ScrollTrigger.create({ trigger: '.after', start: 'top -60%', end: 'max', onToggle: (self) => (covered = self.isActive) });
+
+  if (!REDUCED) {
+    chapters.forEach((c) => {
+      const items = c.querySelectorAll('.panel > *');
+      // finish fading out while the sticky panel is still pinned (it unpins at "bottom bottom")
+      gsap.timeline({ scrollTrigger: { trigger: c, start: 'top 70%', end: 'bottom 105%', scrub: 1 } })
+        .fromTo(items, { y: 60, opacity: 0, filter: 'blur(6px)' }, { y: 0, opacity: 1, filter: 'blur(0px)', stagger: 0.04, duration: 0.18, ease: 'power3.out' })
+        .to(items, { opacity: 1, duration: 0.64 })
+        .to(items, { y: -40, opacity: 0, stagger: 0.02, duration: 0.18, ease: 'power2.in' });
+    });
+    // stat counters (94%, 300+, $2.20+ …)
+    document.querySelectorAll('[data-count]').forEach((el) => {
+      const to = parseFloat(el.dataset.count), dec = +(el.dataset.dec || 0), pre = el.dataset.prefix || '', suf = el.dataset.suffix || '';
+      const o = { v: 0 };
+      gsap.to(o, { v: to, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: el, start: 'top 85%' }, onUpdate: () => (el.textContent = pre + o.v.toFixed(dec) + suf) });
+    });
+  }
+}
+
+function introText() {
+  const tl = gsap.timeline();
+  if (REDUCED) { gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 1 }); return; }
+  gsap.set('.hero h1 .ch', { yPercent: 115, opacity: 0, rotate: 8 });
+  gsap.set('.hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 0, y: 18 });
+  tl.to('.h-white .ch', { yPercent: 0, opacity: 1, rotate: 0, stagger: 0.045, duration: 1.0, ease: 'expo.out' }, 3.2)
+    .to('.h-fire .ch', { yPercent: 0, opacity: 1, rotate: 0, stagger: 0.035, duration: 1.0, ease: 'expo.out' }, 3.5)
+    .to('.hero-tag', { opacity: 1, y: 0, duration: 0.9, ease: 'expo.out' }, 4.2)
+    .to('.hero-cta, .topbar', { opacity: 1, y: 0, duration: 1, ease: 'expo.out', stagger: 0.1 }, 5.2)
+    .to('.scroll-cue', { opacity: 1, y: 0, duration: 1 }, 7);
 }
 
 /* ------------------------------------------------------------------ boot */
 function loadImg(src) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; }); }
+const loaderFill = document.getElementById('loaderFill'), loaderPct = document.getElementById('loaderPct');
 async function run() {
   const [color, mark] = await Promise.all([loadImg(ASSETS + 'logo-color.png'), loadImg(ASSETS + 'mark.png'), document.fonts?.ready]);
   const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
@@ -1206,7 +1291,8 @@ async function run() {
   const prog = { a: [0, 1], b: [0, 1] };
   const onProg = (k) => (e) => {
     prog[k] = [e.loaded, e.total || e.loaded * 2];
-    loaderProgress((prog.a[0] + prog.b[0]) / (prog.a[1] + prog.b[1]));
+    const pct = Math.round(((prog.a[0] + prog.b[0]) / (prog.a[1] + prog.b[1])) * 100);
+    loaderFill.style.transform = `scaleX(${pct / 100})`; loaderPct.textContent = pct;
   };
   const [gltf, tractorGltf] = await Promise.all([
     loader.loadAsync(ASSETS + 'wildfire.glb', onProg('a')),
@@ -1227,8 +1313,9 @@ async function run() {
   firstFrame = true; update(0.016, 0);
   await precompileLightStates();
   composer.render();
-  loaderDone();
-  introText(skipIntro);
+  document.getElementById('loader').classList.add('done');
+  introText();
+  if (skipIntro) gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 1, yPercent: 0, y: 0, rotate: 0 });
   clock.getDelta();
   frame();
 }
@@ -1239,7 +1326,8 @@ export function boot() {
   booted = true;
   run().catch((err) => {
     console.error(err);
-    loaderDone(); showEverything();
+    document.getElementById('loader').classList.add('done');
+    gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar', { opacity: 1 });
   });
 }
 
@@ -1247,16 +1335,5 @@ if (DEBUG) window.__wf = {
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
   snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
-  // offline frame rendering (scripts/render-frames.mjs): stop the live loop, then render exact frames in order.
-  // `time` drives rain, traffic and blinks; `dt` advances the rain between consecutive frames.
-  stop: () => { cancelAnimationFrame(raf); raf = -1; },
-  get rain() { return rain; },
-  frame: (p, introT = 1, time = 1, dt = 1 / 30) => {
-    intro.t = introT; intro.active = false; intro.blink = 0; mouse.x = mouse.y = mouse.tx = mouse.ty = 0;
-    pTarget = pStory = p; firstFrame = true;
-    update(dt, time); firstFrame = true; update(0, time);
-    lensPass.uniforms.uTime.value = 0; // a fixed grain pattern: changing noise in every frame would bloat the video
-    composer.render();
-  },
   get p() { return pStory; }, get dpr() { return renderer.getPixelRatio(); }, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };
