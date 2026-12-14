@@ -4,8 +4,8 @@ import SiteHeader from '@/components/site/SiteHeader';
 import SiteFooter from '@/components/site/SiteFooter';
 import ClosingCta from '@/components/site/ClosingCta';
 
-// Home page: markup of the wildfire-3d design. The 3D scene, scroll story and intro animation run from
-// lib/landing/scene.ts (started by LandingClient). The nav, the positions and every call to action lead to
+// Home page: markup of the wildfire-3d design. The backdrop is the 3D story pre-rendered to frames and played by
+// lib/landing/story.ts; the scroll story and intro text run from lib/landing/ui.ts (both started by LandingClient). The nav, the positions and every call to action lead to
 // the site's own pages; the application form lives on /apply.
 
 const Arrow = () => (
@@ -25,6 +25,7 @@ export default function Home() {
       </div>
 
       <canvas id="scene" aria-hidden="true" />
+      <canvas id="rain" aria-hidden="true" />
       <div className="vignette" aria-hidden="true" />
       <div id="progress" aria-hidden="true" />
 

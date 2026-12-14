@@ -1,0 +1,10 @@
+{
+  "orient": "port",
+  "sizes": [
+    "1080x1920",
+    "1440x2560"
+  ],
+  "introSeconds": 7.5,
+  "intro": 225,
+  "story": 600
+}

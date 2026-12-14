@@ -1,8 +1,9 @@
 # Wildfire Express — 3D recruiting website (Next.js)
 
 Next.js 16 (App Router) + TypeScript + three.js site for **Wildfire Express LLC** (USDOT 3498707 · MC 1154036).
-The home page is a scroll-driven 3D story (night yard → dock → highway → dock). Every other page uses the same design
-(tokens, type, cards, forms, header and footer) over a still frame rendered from that scene, so only the home page runs WebGL.
+The home page is a scroll-driven 3D story (night yard → dock → highway → dock), rendered offline at full quality and played
+back as frames, so every device shows the same crisp image. Every other page uses the same design (tokens, type, cards,
+forms, header and footer) over a still frame rendered from that scene. No page renders 3D in the visitor's browser.
 
 ```bash
 npm install
@@ -17,8 +18,8 @@ Deploy to Vercel (or any Node host). The `/api/lead` route needs a server runtim
 ```
 app/
   fonts.ts              Barlow Condensed, Inter, Montserrat (next/font), shared by both layouts
-  (landing)/            Home  /  — own root layout, so the 3D scene is never loaded on the other pages
-    layout.tsx          metadata, model preloads
+  (landing)/            Home  /  — own root layout, so the frame player is never loaded on the other pages
+    layout.tsx          metadata
     landing.css         the design: tokens, type, buttons, cards, forms, footer (also imported by (site))
     page.tsx            markup: hero, scroll story chapters, positions, drivers, FAQ, closing call to action (the form is on /apply)
   (site)/               every other page, same design
@@ -28,7 +29,7 @@ app/
   api/lead/route.ts     receives applications + contact messages
   sitemap.ts robots.ts
 components/
-  landing/LandingClient.tsx  starts the home page's 3D scene (a separate chunk)
+  landing/LandingClient.tsx  starts the home page's frame player (or, on /?debug, the live 3D scene)
   site/SiteHeader.tsx   top bar with the page nav + accessible mobile menu (focus trap, Esc, scroll lock), on every page incl. home; styles in site/header.css
   site/SiteFooter.tsx   footer links (used on the home page too)
   site/SiteBackdrop.tsx per-page still frame (landscape + portrait) behind the inner pages
@@ -39,10 +40,14 @@ components/
   ContactForm.tsx       topic + message
   OfficeMap.tsx         MapLibre + CARTO office map (Contact), lazy-loaded when scrolled near
 lib/
-  landing/scene.ts      home page scene (night yard → dock A → highway → dock B), scroll story, intro, Lenis
+  landing/story.ts      home page frame player: streams the H.264 sequences, decodes them (WebCodecs), live rain on top
+  landing/ui.ts         home page DOM side: scroll story chapters, counters, intro text, loader, Lenis
+  landing/scene.ts      the 3D scene (night yard → dock A → highway → dock B); only for rendering frames and /?debug
+scripts/render-frames.mjs  renders scene.ts offline into the frame sequences (headless Chrome, no installs)
   site.ts               company facts (phone, email, USDOT/MC, address) and nav
   leads.ts              phone/email validation, consent wording, client submit helper
 public/assets/3d/       wildfire.glb, tractor.glb + tractor-lod.glb (Draco), night HDRI, PBR textures, Draco decoder, logos
+public/assets/3d/seq/  the home page's frame sequences: land/ (1920×1080, 2560×1440, 3840×2160), port/ (1080×1920, 1440×2560)
 public/assets/3d/frames/  inner-page backdrops (WebP, 1920×1080 + 1080×1920) and the OG image, rendered from the scene
 legacy-static/          the earlier plain-HTML version, kept for reference only
 ```
@@ -50,11 +55,20 @@ legacy-static/          the earlier plain-HTML version, kept for reference only
 Backdrops per page are mapped in `components/site/SiteBackdrop.tsx`. To render a new frame, open `/?debug` and call
 `__wf.snap(p)` (p = 0…1 along the scroll story), then save the canvas.
 
-**Frame rate.** While the loader is up, `scene.ts` times real frames on the visitor's GPU and picks a quality tier
-(2: full; 1: simplified tractors `tractor-lod.glb`, no wet-road reflection; 0: also fewer lights, cheaper shadows, box
-pallets) and the largest render scale that fits ~13.5 ms per frame. While scrolling, a pacer lowers the scale if frames
-slip under ~52 fps and raises it back after a few smooth seconds. `/?debug` exposes `__wf.tier`, `__wf.dpr`,
-`__wf.gpuMs()`; `/?debug&full` skips the tiers.
+**Home page frames.** `scripts/render-frames.mjs` opens `/?debug&full` in the installed Chrome (headless, on the GPU),
+renders every frame at 2× (landscape) or 4× (portrait) supersampling, downscales it to each size and encodes it with the
+browser's H.264 encoder: an intro of 225 frames (7.5 s at 30 fps) and a story of 600 frames along the scroll. The rain is
+left out of the frames (it would not compress) and drawn live by `story.ts`. After a change to the scene, with
+`npm run dev` running:
+
+```bash
+node scripts/render-frames.mjs --orient land --bpp 0.12
+node scripts/render-frames.mjs --orient port --bpp 0.12
+```
+
+The player picks the orientation and the smallest size that covers the screen at its pixel ratio, and shows the first
+frame as a still where WebCodecs is missing. `/?debug` still runs the scene live (`__wf.tier`, `__wf.gpuMs()`;
+`/?debug&full` skips its quality tiers).
 
 ## Before launch
 
