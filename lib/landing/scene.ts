@@ -421,7 +421,7 @@ function assignLampLights(focus) {
     while (k > 0 && _near[k - 1].d > d) { _near[k].p = _near[k - 1].p; _near[k].d = _near[k - 1].d; k--; }
     _near[k].p = p; _near[k].d = d;
   }
-  lightPool.forEach((l, i) => l.position.copy(_near[i].p));
+  for (let i = 0; i < lightPool.length; i++) lightPool[i].position.copy(_near[i].p);
 }
 
 const hemi = new THREE.HemisphereLight(0x22386e, 0x0a0b10, 0.65); scene.add(hemi);
@@ -666,16 +666,17 @@ class Rig {
     tractor.traverse((o) => { if (/^wheel_/.test(o.name)) { o.rotation.order = 'YXZ'; (/F[LR]$/.test(o.name) ? this.steer : this.wheels).push(o); } });
     trailer.traverse((o) => { if (/^twheel_/.test(o.name)) { o.rotation.order = 'YXZ'; this.twheels.push(o); } });
     this.doors = ['door_L', 'door_R'].map((n) => trailer.getObjectByName(n));
-    this.dist = 0; this.tdist = 0; this.prevK = null; this.prevA = null;
+    this.dist = 0; this.tdist = 0; this.hasPrev = false; this.prevK = V3(); this.prevA = V3();
     this.K = V3(); this.h = V3(1, 0, 0); this.t = V3(1, 0, 0);
+    this._d = V3(); this._e = V3(); // scratch: setPose runs every frame and allocates nothing
   }
   setPose(K, h, A, steer = 0) {
-    if (this.prevK) {
-      this.dist += K.clone().sub(this.prevK).dot(h);
-      const tdir = K.clone().sub(A).normalize();
-      this.tdist += A.clone().sub(this.prevA).dot(tdir);
+    if (this.hasPrev) {
+      this.dist += this._d.subVectors(K, this.prevK).dot(h);
+      const tdir = this._d.subVectors(K, A).normalize();
+      this.tdist += this._e.subVectors(A, this.prevA).dot(tdir);
     }
-    this.prevK = K.clone(); this.prevA = A.clone();
+    this.prevK.copy(K); this.prevA.copy(A); this.hasPrev = true;
     this.K.copy(K); this.h.copy(h).normalize();
     this.tractor.position.copy(K).addScaledVector(this.h, -KP); this.tractor.position.y = TRACTOR_Y;
     this.tractor.rotation.y = Math.atan2(-this.h.z, this.h.x);
@@ -697,13 +698,21 @@ class Rig {
 /* ------------------------------------------------------------------ paths */
 const P = (pts) => new THREE.CatmullRomCurve3(pts.map(([x, z]) => V3(x, 0, z)), false, 'centripetal');
 const shift = (pts, dx) => pts.map(([x, z]) => [x + dx, z]);
-function pointAtS(c, s) {
-  const L = c.getLength();
-  if (s < 0) return c.getPointAt(0).addScaledVector(c.getTangentAt(0), s);
-  if (s > L) return c.getPointAt(1).addScaledVector(c.getTangentAt(1), s - L);
-  return c.getPointAt(s / L);
+// The per-frame path helpers write into the vector they are given (three's Curve.getTangent allocates two points
+// per call; tangentAt is the same computation into scratch vectors), so a frame allocates nothing for the GC.
+const _ta = V3(), _tb = V3(), _pt = V3();
+function tangentAt(c, u, target) {
+  const t = c.getUtoTmapping(u), d = 0.0001;
+  const t1 = t - d < 0 ? 0 : t - d, t2 = t + d > 1 ? 1 : t + d;
+  return target.copy(c.getPoint(t2, _tb)).sub(c.getPoint(t1, _ta)).normalize();
 }
-function tangentAtS(c, s) { return c.getTangentAt(clamp(s / c.getLength(), 0, 1)); }
+function pointAtS(c, s, target = V3()) {
+  const L = c.getLength();
+  if (s < 0) return c.getPointAt(0, target).addScaledVector(tangentAt(c, 0, _pt), s);
+  if (s > L) return c.getPointAt(1, target).addScaledVector(tangentAt(c, 1, _pt), s - L);
+  return c.getPointAt(s / L, target);
+}
+function tangentAtS(c, s, target = V3()) { return tangentAt(c, clamp(s / c.getLength(), 0, 1), target); }
 function sOf(c, x, z) {
   const L = c.getLength(); let best = 0, bd = Infinity;
   for (let i = 0; i <= 4000; i++) { const p = c.getPointAt(i / 4000); const d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < bd) { bd = d; best = i / 4000; } }
@@ -736,22 +745,25 @@ const SEG = [
   { p0: 0.645, p1: 0.69, c: R2, s0: 0, s1: S.dockB, dir: -1, e: inOut },
   { p0: 0.835, p1: 1.0, c: F3, s0: S.startB, s1: S.far, dir: 1, e: inQuad },
 ];
+// both return shared objects that are overwritten by the next call: read them before calling again
+const _st = { c: null, s: 0, dir: 1 };
 function truckState(p, introS = null) {
-  if (introS !== null) return { c: F1, s: introS, dir: 1 };
+  if (introS !== null) { _st.c = F1; _st.s = introS; _st.dir = 1; return _st; }
   let seg = SEG[0];
   for (const sg of SEG) if (p >= sg.p0) seg = sg;
   const t = (p - seg.p0) / (seg.p1 - seg.p0);
-  return { c: seg.c, s: lerp(seg.s0, seg.s1, seg.e(clamp(t, 0, 1))), dir: seg.dir };
+  _st.c = seg.c; _st.s = lerp(seg.s0, seg.s1, seg.e(clamp(t, 0, 1))); _st.dir = seg.dir;
+  return _st;
 }
-function poseFrom({ c, s, dir }) {
-  const K = pointAtS(c, s);
-  const tan = tangentAtS(c, s);
-  const h = tan.clone().multiplyScalar(dir);
-  const A = pointAtS(c, s - dir * AXLE);
-  const t2 = tangentAtS(c, s + 1.5), t1 = tangentAtS(c, s - 1.5);
+const _pose = { K: V3(), h: V3(), A: V3(), steer: 0 }, _t1 = V3(), _t2 = V3();
+function poseFrom({ c, s, dir }, out = _pose) {
+  pointAtS(c, s, out.K);
+  tangentAtS(c, s, out.h).multiplyScalar(dir);
+  pointAtS(c, s - dir * AXLE, out.A);
+  const t2 = tangentAtS(c, s + 1.5, _t2), t1 = tangentAtS(c, s - 1.5, _t1);
   const dth = Math.atan2(t1.x * t2.z - t1.z * t2.x, t1.x * t2.x + t1.z * t2.z) / 3;
-  const steer = clamp(-Math.atan(6.4 * dth) * dir, -0.6, 0.6);
-  return { K, h, A, steer };
+  out.steer = clamp(-Math.atan(6.4 * dth) * dir, -0.6, 0.6);
+  return out;
 }
 
 /* ------------------------------------------------------------------ camera: shot list
@@ -790,28 +802,43 @@ const INTRO_CAM = { w: [[168, 26, 22], [120, 0, -16]] };
 
 const anchors = new Map();
 function anchorAt(pA) {
-  if (!anchors.has(pA)) { const ps = poseFrom(truckState(pA)); anchors.set(pA, { K: ps.K, h: ps.h }); }
+  if (!anchors.has(pA)) { const ps = poseFrom(truckState(pA), { K: V3(), h: V3(), A: V3(), steer: 0 }); anchors.set(pA, { K: ps.K, h: ps.h }); }
   return anchors.get(pA);
 }
-function inFrame(K, h, v) {
-  const left = V3(h.z, 0, -h.x);
-  return K.clone().addScaledVector(h, v[0]).add(V3(0, v[1], 0)).addScaledVector(left, v[2]);
+// a point in the truck's frame ([forward, up, left] from K along h), written into `out`
+const _left = V3();
+function inFrame(K, h, v, out) {
+  _left.set(h.z, 0, -h.x);
+  out.copy(K).addScaledVector(h, v[0]); out.y += v[1];
+  return out.addScaledVector(_left, v[2]);
 }
-function keyPose(key, rig) {
-  if (key.w) return { o: V3(...key.w[0]), l: key.t ? inFrame(rig.K, rig.h, key.t) : V3(...key.w[1]) };
-  if (key.f) return { o: inFrame(rig.K, rig.h, key.f[0]), l: inFrame(rig.K, rig.h, key.f[1]) };
+// camera position + look-at point of a shot key, written into `out` ({ o, l })
+function keyPose(key, rig, out) {
+  if (key.w) {
+    out.o.fromArray(key.w[0]);
+    if (key.t) inFrame(rig.K, rig.h, key.t, out.l); else out.l.fromArray(key.w[1]);
+    return out;
+  }
+  if (key.f) { inFrame(rig.K, rig.h, key.f[0], out.o); inFrame(rig.K, rig.h, key.f[1], out.l); return out; }
   const an = anchorAt(key.at);
-  return { o: inFrame(an.K, an.h, key.o), l: key.t ? inFrame(rig.K, rig.h, key.t) : inFrame(an.K, an.h, key.l) };
+  inFrame(an.K, an.h, key.o, out.o);
+  if (key.t) inFrame(rig.K, rig.h, key.t, out.l); else inFrame(an.K, an.h, key.l, out.l);
+  return out;
 }
 function shotAt(p) { let sh = SHOTS[0]; for (const s2 of SHOTS) if (p >= s2.p0) sh = s2; return sh; }
 // narrow (portrait) screens get a wider lens so the truck still fits across
 function lensFor(fov) { const a = camera.aspect; return Math.min(72, fov * lerp(1.55, 1, clamp((a - 0.46) / (1.6 - 0.46), 0, 1))); }
+const _kA = { o: V3(), l: V3() }, _kB = { o: V3(), l: V3() }, _kI = { o: V3(), l: V3() }, _kJ = { o: V3(), l: V3() };
+const _cam = { shot: null, t: 0, o: null, l: null, fov: 0, roll: 0 };
+// the camera target for story point p (a shared object, rewritten every frame)
 function cameraFor(p, rig) {
   const sh = shotAt(p);
   const raw = clamp((p - sh.p0) / (sh.p1 - sh.p0), 0, 1);
   const t = sh.ease === 'lin' ? raw : inOut(raw);
-  const A = keyPose(sh.A, rig), B = keyPose(sh.B, rig);
-  return { shot: sh, t, o: A.o.lerp(B.o, t), l: A.l.lerp(B.l, t), fov: lerp(sh.fov[0], sh.fov[1], t), roll: sh.roll ? lerp(sh.roll[0], sh.roll[1], t) : 0 };
+  const A = keyPose(sh.A, rig, _kA), B = keyPose(sh.B, rig, _kB);
+  _cam.shot = sh; _cam.t = t; _cam.o = A.o.lerp(B.o, t); _cam.l = A.l.lerp(B.l, t);
+  _cam.fov = lerp(sh.fov[0], sh.fov[1], t); _cam.roll = sh.roll ? lerp(sh.roll[0], sh.roll[1], t) : 0;
+  return _cam;
 }
 
 /* ------------------------------------------------------------------ forklift + pallets */
@@ -821,19 +848,21 @@ const DYN_SLOTS = [slotLocal(11, 1), slotLocal(12, -1), slotLocal(12, 1)];
 const STATIC_SLOTS = []; for (let r = 0; r <= 10; r++) STATIC_SLOTS.push(slotLocal(r, 1), slotLocal(r, -1)); STATIC_SLOTS.push(slotLocal(11, -1));
 const LOAD = { p0: 0.255, p1: 0.358 }, UNLOAD = { p0: 0.708, p1: 0.808 };
 
+const _fkFrom = V3(), _fkTo = V3(), _fork = { fk: V3(), lift: 0, carry: false };
 function forkCycle(t, from, to, loaded) {
   // from = pallet centre at start, to = pallet centre at end. Forklift faces +Z (into the trailer).
-  // returns { fk: origin, lift, carry, palletPos }
-  const fkFrom = from.clone().setZ(from.z - PALLET_OFF), fkTo = to.clone().setZ(to.z - PALLET_OFF);
-  let pos, lift, carry;
-  if (t < 0.1) { pos = fkFrom; lift = loaded ? sstep(0, 0.1, t) * 0.22 : 0; carry = loaded; }
-  else if (t < 0.45) { const u = inOut((t - 0.1) / 0.35); pos = fkFrom.clone().lerp(fkTo, u); pos.x = lerp(fkFrom.x, fkTo.x, sstep(0, 0.6, u)); lift = loaded ? 0.22 : 0.0; carry = loaded; }
-  else if (t < 0.55) { pos = fkTo; const u = (t - 0.45) / 0.1; lift = loaded ? 0.22 * (1 - u) : 0.22 * u; carry = true; }
-  else if (t < 0.9) { const u = inOut((t - 0.55) / 0.35); pos = fkTo.clone().lerp(fkFrom, u); pos.x = lerp(fkTo.x, fkFrom.x, sstep(0.4, 1, u)); lift = loaded ? 0 : 0.22; carry = !loaded; }
-  else { pos = fkFrom; const u = (t - 0.9) / 0.1; lift = loaded ? 0 : 0.22 * (1 - u); carry = !loaded && u < 1; }
-  const floorY = (z) => lerp(DOCK_H, 1.46, sstep(-62.6, -61.7, z));
-  pos = pos.clone(); pos.y = floorY(pos.z + PALLET_OFF * 0.5);
-  return { fk: pos, lift, carry };
+  // returns { fk: origin, lift, carry } (a shared object, rewritten by the next call)
+  const fkFrom = _fkFrom.copy(from).setZ(from.z - PALLET_OFF), fkTo = _fkTo.copy(to).setZ(to.z - PALLET_OFF);
+  const pos = _fork.fk;
+  let lift, carry;
+  if (t < 0.1) { pos.copy(fkFrom); lift = loaded ? sstep(0, 0.1, t) * 0.22 : 0; carry = loaded; }
+  else if (t < 0.45) { const u = inOut((t - 0.1) / 0.35); pos.copy(fkFrom).lerp(fkTo, u); pos.x = lerp(fkFrom.x, fkTo.x, sstep(0, 0.6, u)); lift = loaded ? 0.22 : 0.0; carry = loaded; }
+  else if (t < 0.55) { pos.copy(fkTo); const u = (t - 0.45) / 0.1; lift = loaded ? 0.22 * (1 - u) : 0.22 * u; carry = true; }
+  else if (t < 0.9) { const u = inOut((t - 0.55) / 0.35); pos.copy(fkTo).lerp(fkFrom, u); pos.x = lerp(fkTo.x, fkFrom.x, sstep(0.4, 1, u)); lift = loaded ? 0 : 0.22; carry = !loaded; }
+  else { pos.copy(fkFrom); const u = (t - 0.9) / 0.1; lift = loaded ? 0 : 0.22 * (1 - u); carry = !loaded && u < 1; }
+  pos.y = lerp(DOCK_H, 1.46, sstep(-62.6, -61.7, pos.z + PALLET_OFF * 0.5)); // the dock floor meets the trailer bed
+  _fork.lift = lift; _fork.carry = carry;
+  return _fork;
 }
 
 /* ------------------------------------------------------------------ assemble the world once assets load */
@@ -841,13 +870,14 @@ let rig = null, traffic = [], forks = {}, pallets = [], cargoInst = null, headCo
 const world = { ready: false };
 // background props that the lower quality tiers simplify (parked + oncoming rigs, rack pallets)
 const lod = { tractors: [], trailers: [], racks: [], mats: new Map(), swap: new Map() };
-// background rigs on tiers 0–1: the same tractor simplified to a quarter of its triangles (tractor-lod.glb, made
-// with gltf-transform simplify; its textures are 8 px placeholders, the full model's materials are used instead)
+// Background rigs on tiers 0–1: the same tractor simplified to a quarter of its triangles (tractor-lod.glb, made
+// with gltf-transform simplify; its textures are 8 px placeholders, the full model's materials are used instead).
+// Six full tractors are ~2.1M triangles, drawn again for the shadow map and the wet mirror (~10 ms of the opening
+// shot on an Intel UHD 730), but on tier 2 the simplified fairing shows on the parked rigs next to the hero truck.
+// Loaded with the other assets, so lowering the tier during the boot benchmark does not wait for the network.
+let lodGltf = null;
 const dynName = (o) => { for (let a = o.parent; a; a = a.parent) if (NAME_DYNAMIC.test(a.name)) return a.name; return ''; };
-async function useLodTractors() {
-  const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
-  const gltf = await new GLTFLoader().setDRACOLoader(draco).loadAsync(ASSETS + 'tractor-lod.glb');
-  draco.dispose();
+function useLodTractors(gltf) {
   const t = gltf.scene.getObjectByName('Tractor'); t.removeFromParent(); t.position.set(0, 0, 0);
   t.traverse((m) => { if (m.isMesh && lod.mats.has(m.material.name)) m.material = lod.mats.get(m.material.name); });
   bake(t);
@@ -858,6 +888,12 @@ async function useLodTractors() {
     const g = geo.get(dynName(m) + '|' + (lod.swap.get(m.material) || m.material).uuid);
     if (g) m.geometry = g;
   });
+}
+// detail nobody can see, dropped on every tier: background cab interiors are hidden behind opaque tinted glass, and
+// the parked, docked and oncoming trailers stay closed (their cargo instances are only the hero trailer's business)
+function hideUnseen() {
+  for (const tr of lod.tractors) tr.traverse((m) => { if (m.isMesh && m.material?.name === 'interior') m.visible = false; });
+  for (const tl of lod.trailers) tl.traverse((m) => { if (m.isInstancedMesh) m.visible = false; });
 }
 
 function cone(len = 26, rad = 4.2) {
@@ -996,53 +1032,49 @@ function update(dt, time) {
   docks.B.doorPanels[-936].position.y = DOCK_H + 1.55 + openB * 3.05;
 
   // forklifts + moving pallets
-  const trailerSlotWorld = (i) => rig.trailer.localToWorld(DYN_SLOTS[i].clone());
   const fA = forks.A, fB = forks.B;
   const lt = clamp((p - LOAD.p0) / (LOAD.p1 - LOAD.p0), 0, 1) * 3;
   const ut = clamp((p - UNLOAD.p0) / (UNLOAD.p1 - UNLOAD.p0), 0, 1) * 3;
-  const placeFork = (f, c) => { f.obj.position.copy(c.fk); f.carriage.position.y = 0.1 + c.lift; };
   // loading at A: pallet k goes staging → slot k
   {
     const k = Math.min(2, Math.floor(lt)), t = lt >= 3 ? 1 : lt - k;
-    const from = docks.A.stage[k].clone(), to = trailerSlotWorld(k);
-    const c = forkCycle(t, from, to, true);
+    const c = forkCycle(t, docks.A.stage[k], trailerSlotWorld(k, _slot), true);
     placeFork(fA, c);
     for (let i = 0; i < 3; i++) {
       const pl = pallets[i];
       pl.rotation.set(0, Math.PI / 2, 0);
       if (p < LOAD.p0 || (i > k && lt < 3)) pl.position.copy(docks.A.stage[i]);
-      else if (i === k && lt < 3 && c.carry) pl.position.copy(c.fk).add(V3(0, fA.carriage.position.y - 0.13, PALLET_OFF));
-      else { pl.position.copy(trailerSlotWorld(i)); pl.rotation.y = rig.trailer.rotation.y; }
+      else if (i === k && lt < 3 && c.carry) { pl.position.copy(c.fk); pl.position.y += fA.carriage.position.y - 0.13; pl.position.z += PALLET_OFF; }
+      else { trailerSlotWorld(i, pl.position); pl.rotation.y = rig.trailer.rotation.y; }
     }
   }
   // unloading at B: pallet (2-k) goes slot → staging
   {
     const k = Math.min(2, Math.floor(ut)), t = ut >= 3 ? 1 : ut - k, i = 2 - k;
-    const from = docks.B.stage[i].clone(), to = trailerSlotWorld(i);
-    const c = forkCycle(t, from, to, false);
+    const c = forkCycle(t, docks.B.stage[i], trailerSlotWorld(i, _slot), false);
     placeFork(fB, c);
     if (p >= UNLOAD.p0) {
       for (let j = 0; j < 3; j++) {
         const kj = 2 - j, pl = pallets[j];
         if (ut >= 3 || kj < k) { pl.position.copy(docks.B.stage[j]); pl.rotation.set(0, Math.PI / 2, 0); }
-        else if (kj === k && c.carry && t >= 0.45) { pl.position.copy(c.fk).add(V3(0, fB.carriage.position.y - 0.13, PALLET_OFF)); pl.rotation.set(0, Math.PI / 2, 0); }
+        else if (kj === k && c.carry && t >= 0.45) { pl.position.copy(c.fk); pl.position.y += fB.carriage.position.y - 0.13; pl.position.z += PALLET_OFF; pl.rotation.set(0, Math.PI / 2, 0); }
       }
     }
   }
-  if (p < LOAD.p0) { fA.obj.position.copy(docks.A.stage[0]).add(V3(0, 0, -PALLET_OFF - 1.6)); fA.carriage.position.y = 0.1; }
+  if (p < LOAD.p0) { fA.obj.position.copy(docks.A.stage[0]); fA.obj.position.z += -PALLET_OFF - 1.6; fA.carriage.position.y = 0.1; }
 
   // lights follow the action
-  const focus = pose.K.clone();
+  const focus = _focus.copy(pose.K);
   const inA = p > 0.16 && p < 0.39, inB = p > 0.64 && p < 0.845;
   const dockX = inB ? -936 : -176;
   dockLights[0].position.set(dockX, 9, -70); dockLights[1].position.set(dockX + 6, 8, -86);
-  dockLights.forEach((l, i) => (l.intensity = inA || inB ? (i ? 150 : 250) : 0));
+  for (let i = 0; i < dockLights.length; i++) dockLights[i].intensity = inA || inB ? (i ? 150 : 250) : 0;
   dockSpot.position.set(dockX + 2, 6.3, -61); dockSpot.target.position.set(dockX, 0, -48); dockSpot.intensity = inA || inB ? 650 : 0;
   // a light at zero intensity still costs every pixel: the dock lights only exist while a dock is on screen
   // (the shader variants for both states are compiled during the loader, so switching does not stutter)
   setLightState(inA || inB, night(p) > 0.001 && !(inA || inB));
-  assignLampLights(camera.position.clone().lerp(focus, 0.6));
-  moon.position.copy(focus).add(V3(-30, 60, 24)); moon.target.position.copy(focus);
+  assignLampLights(_lampFocus.copy(camera.position).lerp(focus, 0.6));
+  moon.position.copy(focus).add(MOON_OFFSET); moon.target.position.copy(focus);
 
   // 24/7 chapter: warm cab glow + soft pulse in the glass
   const nt = night(p);
@@ -1061,11 +1093,11 @@ function update(dt, time) {
   }
 
   // camera
-  let target = cameraFor(p, rig);
+  const target = cameraFor(p, rig);
   if (introRunning && p < 0.002) {
-    const a = keyPose(INTRO_CAM, rig), b = keyPose(SHOTS[0].A, rig);
+    const a = keyPose(INTRO_CAM, rig, _kI), b = keyPose(SHOTS[0].A, rig, _kJ);
     const u = inOut(sstep(0.0, 1.0, intro.t));
-    target = { ...target, o: a.o.lerp(b.o, u), l: a.l.lerp(b.l, u), fov: SHOTS[0].fov[0], roll: 0 };
+    target.o = a.o.lerp(b.o, u); target.l = a.l.lerp(b.l, u); target.fov = SHOTS[0].fov[0]; target.roll = 0;
   }
   mouse.x += (mouse.tx - mouse.x) * (1 - Math.exp(-dt * 3)); mouse.y += (mouse.ty - mouse.y) * (1 - Math.exp(-dt * 3));
   // hard cut when the edit moves to a new shot; inside a shot only a light damping against scroll jitter
@@ -1075,7 +1107,7 @@ function update(dt, time) {
   firstFrame = false;
   camera.position.copy(camPos);
   const shake = REDUCED ? 0 : target.shot.shake || 0;
-  if (shake) camera.position.add(V3(Math.sin(time * 23.1) + Math.sin(time * 37.7) * 0.5, Math.sin(time * 29.3) + Math.sin(time * 51.9) * 0.4, 0).multiplyScalar(shake * 0.6));
+  if (shake) camera.position.add(_shake.set(Math.sin(time * 23.1) + Math.sin(time * 37.7) * 0.5, Math.sin(time * 29.3) + Math.sin(time * 51.9) * 0.4, 0).multiplyScalar(shake * 0.6));
   camera.lookAt(camLook);
   if (target.roll) camera.rotateZ(target.roll);
   const fov = lensFor(target.fov);
@@ -1086,11 +1118,15 @@ function update(dt, time) {
   updateWet();
   lensPass.uniforms.uTime.value = time;
   updateRain(dt);
-  const beacon = 0.5 + 0.5 * Math.sin(time * 9);
   const coneK = lastShot && lastShot.cones !== undefined ? lastShot.cones : 1;
-  headCones.forEach((c) => (c.material.uniforms.uI.value = ((p > 0.17 && p < 0.378) || (p > 0.645 && p < 0.835) ? 0.35 : 1) * coneK));
-  void beacon;
+  const coneI = ((p > 0.17 && p < 0.378) || (p > 0.645 && p < 0.835) ? 0.35 : 1) * coneK;
+  for (const c of headCones) c.material.uniforms.uI.value = coneI;
 }
+// scratch for update(): it runs every frame, so it allocates nothing (no garbage-collection hitches while scrolling)
+const _slot = V3(), _focus = V3(), _lampFocus = V3(), _shake = V3(), MOON_OFFSET = V3(-30, 60, 24);
+// a pallet slot of the hero trailer in world space, written into `out`
+function trailerSlotWorld(i, out) { return rig.trailer.localToWorld(out.copy(DYN_SLOTS[i])); }
+function placeFork(f, c) { f.obj.position.copy(c.fk); f.carriage.position.y = 0.1 + c.lift; }
 
 function quantize(p) {
   const keys = [0, 0.13, 0.2, 0.32, 0.47, 0.58, 0.67, 0.75, 0.9, 1];
@@ -1101,14 +1137,15 @@ function quantize(p) {
 const clock = new THREE.Clock();
 let raf = 0;
 // once the solid sections (positions, FAQ, form, footer) cover the scene, it only shows through a 95% scrim:
-// render it at half rate there, so scrolling and typing in the form stay smooth on weaker machines
-let covered = false, skipFrame = false;
+// the last frame stays on screen and nothing is drawn, so scrolling and typing there leave the GPU to the page
+let covered = false;
 /* ------------------------------------------------------------------ quality
    The full design needs a strong GPU (an integrated Intel GPU draws it at ~10–20 fps in 1080p). While the loader
    is up, a short benchmark picks the tier and render scale that fit a 60 fps frame; afterwards the pacer keeps
-   adjusting the scale. Tier 2 = the design as made; 1 = without the wet-asphalt mirror (a second scene render), with
-   simplified background rigs (no cab interiors, no cargo in closed trailers); 0 = also two lamp lights instead of four, cheaper shadows updated at 30 Hz,
-   and simple boxes for the rack pallets in the warehouses. */
+   adjusting the scale. Every tier skips the detail nobody can see (hideUnseen). Tier 2 = the design as made;
+   1 = without the wet-asphalt mirror (a second scene render), with simplified background tractors; 0 = also two
+   lamp lights instead of four, cheaper shadows updated at 30 Hz, and simple boxes for the rack pallets in the
+   warehouses. */
 const FRAME_BUDGET = 13.5; // ms of GPU time per frame, the rest of 16.7 ms is left to the page itself
 let tier = 2, scaleCap = MAX_SCALE, frameNo = 0;
 const gl = renderer.getContext(), _px = new Uint8Array(4);
@@ -1122,9 +1159,6 @@ function setTier(t) {
   tier = t;
   if (t <= 1) {
     if (wet) { scene.remove(wet); wet.dispose(); wet = null; streaks.material.opacity = 0.55; }
-    // background rigs: the cab interior is invisible behind the tinted glass; parked/oncoming trailers are closed
-    for (const tr of lod.tractors) tr.traverse((m) => { if (m.isMesh && m.material?.name === 'interior') m.visible = false; });
-    for (const tl of lod.trailers) tl.traverse((m) => { if (m.isInstancedMesh) m.visible = false; });
   }
   if (t === 0) {
     lightPool.slice(2).forEach((l) => (l.visible = false));
@@ -1168,7 +1202,7 @@ function fitScale() {
   return Math.sqrt(Math.max(0, FRAME_BUDGET - fixed) / perPx);
 }
 async function lowerTier() {
-  if (tier === 2) await useLodTractors().catch((e) => console.warn('LOD tractor not loaded', e));
+  if (tier === 2 && lodGltf) useLodTractors(lodGltf);
   setTier(tier - 1);
 }
 async function pickQuality() {
@@ -1250,7 +1284,7 @@ function pace(raw, time) {
 }
 function frame() {
   raf = requestAnimationFrame(frame);
-  if (covered && (skipFrame = !skipFrame)) return;
+  if (covered) return;
   const raw = clock.getDelta();
   if (timerExt) gpuPoll();
   if (gpuLive) paceGpu(clock.elapsedTime); else pace(raw, clock.elapsedTime);
@@ -1384,14 +1418,17 @@ async function run() {
     const pct = Math.round(((prog.a[0] + prog.b[0]) / (prog.a[1] + prog.b[1])) * 100);
     loaderFill.style.transform = `scaleX(${pct / 100})`; loaderPct.textContent = pct;
   };
-  const [gltf, tractorGltf] = await Promise.all([
+  const [gltf, tractorGltf, lodModel] = await Promise.all([
     loader.loadAsync(ASSETS + 'wildfire.glb', onProg('a')),
     loader.loadAsync(ASSETS + 'tractor.glb', onProg('b')),
+    loader.loadAsync(ASSETS + 'tractor-lod.glb').catch((e) => (console.warn('LOD tractor not loaded', e), null)),
     Promise.all(texReady),
     envReady,
   ]);
   draco.dispose();
+  lodGltf = lodModel;
   assemble(gltf, tractorGltf, { color, mark });
+  hideUnseen();
   setupScroll();
   const skipIntro = REDUCED || scrollY > 40;
   if (skipIntro) intro.t = 1; else intro.active = true;
