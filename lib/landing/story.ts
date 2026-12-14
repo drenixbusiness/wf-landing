@@ -54,7 +54,8 @@ class Seq {
   }
 
   // software decoding where the browser offers it: an integrated GPU's video engine shares the GPU with the page's
-  // compositing, and decoding a group of pictures there made frames stutter (Intel UHD 730: ~5% late frames vs 0.3%)
+  // compositing, and decoding a group of pictures there made frames stutter (Intel UHD 730, 1080p: ~5% late frames
+  // with the hardware decoder vs 0.3% in software; the 1440×2560 phone variant: ~36 fps vs ~128 fps)
   software = false;
   config(description?: Uint8Array): VideoDecoderConfig {
     return { codec: this.idx.codec, codedWidth: this.idx.codedWidth, codedHeight: this.idx.codedHeight, description, optimizeForLatency: true, ...(this.software ? { hardwareAcceleration: 'prefer-software' as const } : {}) };
@@ -150,8 +151,9 @@ class Seq {
 /* ------------------------------------------------------------------ variant: orientation × size */
 function pickVariant(m: { land: string[]; port: string[] }) {
   const dpr = Math.min(devicePixelRatio || 1, 3);
-  const port = innerHeight > innerWidth * 1.1 && m.port.length > 0;
+  const port = (innerHeight > innerWidth * 1.1 && m.port.length > 0) || !m.land.length;
   const list = port ? m.port : m.land;
+  if (!list.length) throw new Error('no frame sequences');
   const sizes = list.map((s) => s.split('x').map(Number) as [number, number]).sort((a, b) => a[0] - b[0]);
   // the frame covers the screen: what the screen needs in frame pixels
   const [fw, fh] = sizes[0];
@@ -222,8 +224,7 @@ async function run() {
   let mode: 'intro' | 'story' = skipIntro ? 'story' : 'intro';
   let introStart = 0, fade = 1, fadeFrom: Pic | null = null;
   let pTarget = 0, T = 0, covered = false, dirty = true;
-  const Q = new URLSearchParams(location.search);
-  const rain = !Q.has('norain') && !REDUCED && v.orient === 'land' && !matchMedia('(pointer: coarse)').matches ? startRain(document.getElementById('rain') as HTMLCanvasElement) : null;
+  const rain = !REDUCED && v.orient === 'land' && !matchMedia('(pointer: coarse)').matches ? startRain(document.getElementById('rain') as HTMLCanvasElement) : null;
 
   setupScroll({
     story: (p) => {
@@ -242,7 +243,7 @@ async function run() {
   if (STATS) (window as unknown as { __story: unknown }).__story = { stats, story, intro };
   // draws frame f (fractional: the two neighbours blended); asks the decoder for its group and the next one ahead
   const draw = (s: Seq, f: number, ahead: number) => {
-    const i0 = Math.floor(f), a = Q.has('noblend') ? 0 : f - i0;
+    const i0 = Math.floor(f), a = f - i0;
     s.want = i0;
     s.request(i0); s.request(i0 + s.idx.gop * ahead);
     if (a > 0.001) s.request(i0 + 1);
