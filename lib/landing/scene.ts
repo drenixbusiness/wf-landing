@@ -1,7 +1,8 @@
 // @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
 // the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
-// the apply form moved to its own page (/apply), allocation-free hot paths, and quality tiers + a frame pacer
-// that hold 60 fps on weaker GPUs (see "quality").
+// the apply form moved to its own page (/apply), allocation-free hot paths, one combined finishing pass, a light
+// set that never changes (no shader compiles mid-scroll), a warm-up of the whole story behind the loader, and one
+// render resolution per device that never changes while anything moves (see "quality").
 import * as THREE from 'three';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -11,10 +12,8 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
-import { TAARenderPass } from 'three/addons/postprocessing/TAARenderPass.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -58,7 +57,8 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPrefer
 // FXAA + contrast-adaptive sharpening, instead of the browser stretching a small canvas (which looked blurry).
 const NATIVE = Math.min(devicePixelRatio || 1, 2);
 const MAX_SCALE = Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75);
-const MIN_SCALE = 0.45;
+// the floor: below it the picture reads as pixelated, whatever the frame rate (a phone's CSS pixel is already small)
+const MIN_SCALE = MOBILE ? 0.8 : 0.6;
 let renderScale = MAX_SCALE;
 renderer.setPixelRatio(NATIVE);
 renderer.setSize(innerWidth, innerHeight, false);
@@ -77,24 +77,52 @@ const composer = new EffectComposer(renderer);
 composer.setPixelRatio(renderScale);
 const renderPass = new RenderPass(scene, camera);
 composer.addPass(renderPass);
-// still frames: draws the scene with the camera jittered by a fraction of a pixel and averages 32 samples (see
-// "still" below); three's pass, plus the resize of its hold target that it leaves out
-class StillPass extends TAARenderPass {
-  setSize(w, h) { super.setSize(w, h); if (this.holdRenderTarget) this.holdRenderTarget.setSize(w, h); }
-}
-const stillPass = new StillPass(scene, camera);
-stillPass.enabled = false;
-composer.addPass(stillPass);
 // bloom only on real light sources (HDR values well above white), not on lit paint or concrete
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.27, 0.32, 1.6);
 composer.addPass(bloom);
-composer.addPass(new OutputPass());
-// below screen resolution, FXAA smooths the edges before they are scaled up (MSAA costs too much on the GPUs that
-// need a lower scale); off when the scene is supersampled
-const fxaaPass = new ShaderPass(FXAAShader);
-composer.addPass(fxaaPass);
-// camera finish, at screen resolution: scale-up with sharpening, soft vignette, a hint of lens fringing at the edges,
-// fine film grain
+// Tone mapping + FXAA in one pass at the render scale. Before, three passes followed the bloom (three's OutputPass,
+// FXAA, the lens finish), each writing and reading the whole picture again; now FXAA reads the HDR scene and tone-maps
+// as it samples (the renderer's ACES + sRGB, exactly as OutputPass), which saves one of them. FXAA runs on the
+// scene's own texels (at screen resolution, between texels, it left dashed stair-steps along edges after the
+// scale-up). It finds edges from a cheap estimate of each neighbour's displayed brightness (HDR luminance through a
+// smooth curve and gamma); only the colour it finally picks gets the full tone mapping.
+const fxaaCode = FXAAShader.fragmentShader
+  .replace('uniform vec2 resolution;', '')
+  .replace('return texture( tex2D, uv );', 'return vec4( display( texture( tex2D, uv ).rgb ), 1.0 );')
+  .replace('return dot( Sample( tex2D, uv ).rgb, vec3( 0.3, 0.59, 0.11 ) );', 'return shownLuma( texture( tex2D, uv ).rgb );')
+  .replace(/void main\(\) \{[\s\S]*$/, '');
+if (!fxaaCode.includes('display( texture') || !fxaaCode.includes('shownLuma') || fxaaCode.includes('void main')) console.warn('FXAAShader changed: check the tone mapping + FXAA pass');
+const aaPass = new ShaderPass(new THREE.ShaderMaterial({
+  name: 'ToneMapFXAA',
+  toneMapped: false, // tone mapping happens in the shader, per sample
+  uniforms: { tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2() }, uAA: { value: 1 }, uSharp: { value: 0 }, toneMappingExposure: { value: renderer.toneMappingExposure } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+  fragmentShader: `uniform vec2 uTexel; uniform float uAA; uniform float uSharp;
+    #include <tonemapping_pars_fragment>
+    // a scene texel as it is shown: tone-mapped, sRGB
+    vec3 display(vec3 c){ return sRGBTransferOETF(vec4(ACESFilmicToneMapping(c), 1.0)).rgb; }
+    float shownLuma(vec3 c){ float l = dot(c, vec3(0.2126, 0.7152, 0.0722)) * toneMappingExposure * 1.6; return sqrt(l / (1.0 + l)); }
+    ${fxaaCode}
+    float lumaAt(vec2 uv){ return shownLuma(texture2D(tDiffuse, uv).rgb); }
+    void main(){
+      vec4 col = uAA > 0.0 ? ApplyFXAA(tDiffuse, uTexel, vUv) : vec4(display(texture2D(tDiffuse, vUv).rgb), 1.0);
+      if (uSharp > 0.0) {
+        // below screen resolution: sharpening after AMD FidelityFX CAS, here on the scene's own texels (between
+        // them, after the scale-up, it left a periodic dashed pattern along edges). The cross of neighbours is
+        // weighted by the texel's contrast headroom, so flat areas and hard edges get less (no halos, no boosted
+        // noise); the change in brightness goes to all three channels.
+        float m = lumaAt(vUv), b = lumaAt(vUv - vec2(0.0, uTexel.y)), h = lumaAt(vUv + vec2(0.0, uTexel.y));
+        float d = lumaAt(vUv - vec2(uTexel.x, 0.0)), f = lumaAt(vUv + vec2(uTexel.x, 0.0));
+        float mn = min(m, min(min(b, h), min(d, f))), mx = max(m, max(max(b, h), max(d, f)));
+        float w = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0)) * (-1.0 / mix(8.0, 5.0, uSharp));
+        col.rgb = clamp(col.rgb + ((m + (b + h + d + f) * w) / (1.0 + 4.0 * w) - m), 0.0, 1.0);
+      }
+      gl_FragColor = col;
+    }`,
+}));
+composer.addPass(aaPass);
+// camera finish, at screen resolution: bicubic scale-up (below screen resolution), soft vignette, a hint of lens
+// fringing at the edges, fine film grain
 const lensPass = new ShaderPass({
   uniforms: {
     tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(innerWidth, innerHeight) },
@@ -104,20 +132,25 @@ const lensPass = new ShaderPass({
   fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; uniform vec2 uTexel; uniform float uSharp;
     varying vec2 vUv;
     float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
+    // Catmull-Rom (bicubic) scale-up from five bilinear reads: as sharp as the scene texels allow, without the
+    // blur of a plain bilinear stretch. (A sharpening filter on top of the bilinear one left a periodic dashed
+    // pattern along edges at fractional scales.)
+    vec3 catmullRom(vec2 uv){
+      vec2 size = 1.0 / uTexel, pos = uv * size, t1 = floor(pos - 0.5) + 0.5, f = pos - t1;
+      vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+      vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+      vec2 w12 = w1 + w2, t12 = (t1 + w2 / w12) * uTexel, t0 = (t1 - 1.0) * uTexel, t3 = (t1 + 2.0) * uTexel;
+      vec3 s = texture2D(tDiffuse, vec2(t12.x, t0.y)).rgb * (w12.x * w0.y)
+             + texture2D(tDiffuse, vec2(t0.x, t12.y)).rgb * (w0.x * w12.y)
+             + texture2D(tDiffuse, t12).rgb * (w12.x * w12.y)
+             + texture2D(tDiffuse, vec2(t3.x, t12.y)).rgb * (w3.x * w12.y)
+             + texture2D(tDiffuse, vec2(t12.x, t3.y)).rgb * (w12.x * w3.y);
+      return clamp(s / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0, 1.0);
+    }
     void main(){
       vec2 c = vUv - 0.5; float r2 = dot(c, c);
-      vec3 e = texture2D(tDiffuse, vUv).rgb;
+      vec3 e = uSharp > 0.0 ? catmullRom(vUv) : texture2D(tDiffuse, vUv).rgb;
       vec3 col = e;
-      if (uSharp > 0.0) {
-        // scale-up sharpening after AMD FidelityFX CAS: the cross of neighbouring scene texels, weighted by the
-        // pixel's contrast headroom, so flat areas and hard edges get less (no halos, no boosted noise)
-        vec3 b = texture2D(tDiffuse, vUv - vec2(0.0, uTexel.y)).rgb, h = texture2D(tDiffuse, vUv + vec2(0.0, uTexel.y)).rgb;
-        vec3 d = texture2D(tDiffuse, vUv - vec2(uTexel.x, 0.0)).rgb, f = texture2D(tDiffuse, vUv + vec2(uTexel.x, 0.0)).rgb;
-        vec3 mn = min(e, min(min(b, h), min(d, f))), mx = max(e, max(max(b, h), max(d, f)));
-        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-        vec3 w = amp * (-1.0 / mix(8.0, 5.0, uSharp));
-        col = clamp((e + (b + h + d + f) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
-      }
       #ifndef NO_FRINGE
       vec2 off = c * r2 * 0.006;
       col.r += texture2D(tDiffuse, vUv + off).r - e.r;
@@ -139,9 +172,10 @@ function syncScale() {
   const w = Math.max(1, Math.floor(innerWidth * renderScale)), h = Math.max(1, Math.floor(innerHeight * renderScale));
   const ratio = renderScale / NATIVE;
   lensPass.uniforms.uTexel.value.set(1 / w, 1 / h);
-  lensPass.uniforms.uSharp.value = ratio >= 1.15 ? 0 : clamp((1.15 - ratio) / 0.6, 0.05, 1);
-  fxaaPass.enabled = ratio < 1.15;
-  fxaaPass.uniforms.resolution.value.set(1 / w, 1 / h);
+  lensPass.uniforms.uSharp.value = ratio < 0.98 ? 1 : 0; // bicubic scale-up only when scaling up
+  aaPass.uniforms.uTexel.value.set(1 / w, 1 / h);
+  aaPass.uniforms.uAA.value = ratio < 1.15 ? 1 : 0; // no FXAA when the scene is supersampled
+  aaPass.uniforms.uSharp.value = ratio >= 0.98 ? 0 : clamp((1.15 - ratio) / 0.6, 0.05, 1);
   if (starMat) starMat.size = (2.2 * renderScale) / NATIVE;
 }
 syncScale();
@@ -898,9 +932,8 @@ function useLodTractors(gltf) {
     if (g) { detailSwaps.push({ mesh: m, full: m.geometry, lite: g }); m.geometry = g; }
   });
 }
-// meshes the lower tiers draw simplified; a still frame draws them in full again (cost does not matter there)
+// meshes the lower tiers draw simplified
 const detailSwaps = [];
-function fullDetail(on) { for (const d of detailSwaps) d.mesh.geometry = on ? d.full : d.lite; }
 // detail nobody can see, dropped on every tier: background cab interiors are hidden behind opaque tinted glass, and
 // the parked, docked and oncoming trailers stay closed (their cargo instances are only the hero trailer's business)
 function hideUnseen() {
@@ -1003,22 +1036,11 @@ const camPos = V3(), camLook = V3(), mouse = { x: 0, y: 0, tx: 0, ty: 0 };
 let firstFrame = true, lastShot = null, storyMotion = 0, lastTarget = 0, targetAge = 0;
 
 const night = (p) => sstep(0.54, 0.562, p) * (1 - sstep(0.62, 0.643, p));
-let lightState = '';
-function setLightState(dock, cab) {
-  const key = (dock ? 'd' : '') + (cab ? 'c' : '');
-  if (key === lightState) return;
-  lightState = key;
-  dockLights[0].visible = dockSpot.visible = dock;
-  dockLights[1].visible = dock && tier > 0;
-  world.cabGlow.visible = cab;
-}
-// compile the shader variants of every light state up front
-async function precompileLightStates() {
-  const compile = () => renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
-  const keep = lightState;
-  for (const [d, c] of [[true, false], [false, true], [false, false]]) { setLightState(d, c); await compile(); }
-  lightState = ''; setLightState(keep.includes('d'), keep.includes('c'));
-}
+// The set of lights never changes once the boot is done. three compiles one shader per material for every count
+// of visible lights, so switching the dock lights or the cab glow on used to compile ~20 shaders in the middle of a
+// scroll: the page froze for 3–4 s at the docks and at the night chapter (Intel UHD 730). A light that is "off"
+// stays in the scene at zero intensity instead; the shader skips a light whose colour is zero (see
+// lights_fragment_begin above), so it costs next to nothing.
 function update(dt, time) {
   if (!world.ready) return;
   // story progress, smoothed
@@ -1085,9 +1107,6 @@ function update(dt, time) {
   dockLights[0].position.set(dockX, 9, -70); dockLights[1].position.set(dockX + 6, 8, -86);
   for (let i = 0; i < dockLights.length; i++) dockLights[i].intensity = inA || inB ? (i ? 150 : 250) : 0;
   dockSpot.position.set(dockX + 2, 6.3, -61); dockSpot.target.position.set(dockX, 0, -48); dockSpot.intensity = inA || inB ? 650 : 0;
-  // a light at zero intensity still costs every pixel: the dock lights only exist while a dock is on screen
-  // (the shader variants for both states are compiled during the loader, so switching does not stutter)
-  setLightState(inA || inB, night(p) > 0.001 && !(inA || inB));
   assignLampLights(_lampFocus.copy(camera.position).lerp(focus, 0.6));
   moon.position.copy(focus).add(MOON_OFFSET); moon.target.position.copy(focus);
 
@@ -1163,8 +1182,9 @@ let raf = 0;
 let covered = false;
 /* ------------------------------------------------------------------ quality
    The full design needs a strong GPU (an integrated Intel GPU draws it at ~10–20 fps in 1080p). While the loader
-   is up, a short benchmark picks the tier and render scale that fit a 60 fps frame; afterwards the pacer keeps
-   adjusting the scale. Every tier skips the detail nobody can see (hideUnseen). Tier 2 = the design as made;
+   is up, a short benchmark picks the tier and the render scale that fit a 60 fps frame in the heaviest shot; that
+   scale then holds for the whole scroll and is only corrected while the view is at rest (see below), so the
+   picture never changes sharpness in motion. Every tier skips the detail nobody can see (hideUnseen). Tier 2 = the design as made;
    1 = without the wet-asphalt mirror (a second scene render), with simplified background tractors; 0 = also two
    lamp lights instead of four, cheaper shadows updated at 30 Hz, and simple boxes for the rack pallets in the
    warehouses. */
@@ -1199,20 +1219,25 @@ function setTier(t) {
     document.documentElement.classList.add('lowfx');
   }
 }
-// average GPU time of one finished frame over two representative shots (yard, highway)
-function gpuMs() {
+// GPU time of one finished frame over the story's typical shots (yard, dock, highway, night, dock B): the mean,
+// pulled towards the heaviest shot (the resolution stays the same through the whole scroll, so the expensive views
+// may run only a little over the budget)
+const BENCH_SHOTS = [0.02, 0.2, 0.45, 0.58, 0.75];
+const HEAVY_SHOTS = [0.58, 0.75]; // the night chapter and dock B: the most expensive views
+function gpuMs(shots = BENCH_SHOTS) {
   const sp = pStory, st = pTarget, sf = firstFrame;
-  let total = 0;
-  for (const p of [0.02, 0.5]) {
+  let worst = 0, sum = 0;
+  for (const p of shots) {
     pTarget = pStory = p; firstFrame = true; update(0.016, 1);
     composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px); // first use: uploads, caches
     if (tier === 0) renderer.shadowMap.needsUpdate = true; // one shadow refresh per two frames, as at runtime
     const t0 = performance.now();
     composer.render(); composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px);
-    total += (performance.now() - t0) / 2;
+    const ms = (performance.now() - t0) / 2;
+    worst = Math.max(worst, ms); sum += ms;
   }
   pStory = sp; pTarget = st; firstFrame = sf;
-  return total / 2;
+  return Math.max(sum / shots.length, worst / 1.12);
 }
 // the largest render scale whose frame fits the budget, from two timings (time ≈ fixed + per-pixel · scale²)
 function fitScale() {
@@ -1228,18 +1253,46 @@ async function lowerTier() {
   if (tier === 2 && lodGltf) useLodTractors(lodGltf);
   setTier(tier - 1);
 }
+// ?debug&scale=0.8 holds that render scale (tests)
+const FIXED_SCALE = DEBUG ? parseFloat(new URLSearchParams(location.search).get('scale')) || 0 : 0;
 async function pickQuality() {
   if (DEBUG && new URLSearchParams(location.search).has('full')) return;
-  if (MOBILE) await lowerTier();
-  for (;;) {
-    // the fit is a model: check the scale it picks with a real timing before settling on this tier
-    const s = clamp(fitScale(), MIN_SCALE, MAX_SCALE);
-    setScale(s);
-    const fits = gpuMs() <= FRAME_BUDGET * 1.1;
-    if (tier === 0 || (fits && s >= Math.min(1, MAX_SCALE))) { scaleCap = s; return; }
+  if (FIXED_SCALE) { // with &tier=N (default 0)
+    const t = +(new URLSearchParams(location.search).get('tier') || 0);
+    while (tier > t) await lowerTier();
+    setScale(FIXED_SCALE); return;
+  }
+  // the tier: the richest one whose heaviest shots fit the budget at the screen's own resolution (sharpness comes
+  // before the extras); a quick test on two shots each, the full five-shot fit only for the tier that stays (the
+  // full fit on every tier made the loader wait ~16 s on an Intel UHD 730)
+  if (saved) { setScale(scaleCap = clamp(saved.scale, MIN_SCALE, MAX_SCALE)); return; }
+  setScale(Math.min(1, MAX_SCALE));
+  while (tier > 0 && gpuMs(HEAVY_SHOTS) > FRAME_BUDGET * 1.1) {
     await lowerTier();
     await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
   }
+  scaleCap = clamp(fitScale(), MIN_SCALE, MAX_SCALE);
+  setScale(scaleCap);
+  try { localStorage.setItem(QUALITY_KEY, JSON.stringify({ id: deviceId, tier, scale: +scaleCap.toFixed(3) })); } catch {}
+}
+/* The quality choice, before anything is compiled. Every first draw of a shader costs (on Windows the browser
+   translates it for Direct3D only then), and lowering the tier recompiles them all: measuring the richest tier on a
+   GPU that cannot hold it cost ~8 s of the loader on an Intel UHD 730. So: a GPU's earlier result (same browser,
+   same GPU, same window size) is reused, and integrated GPUs of the kind that never hold the richer tiers start at
+   the simplest one. Any other GPU is measured from the richest tier down, as before. */
+const QUALITY_KEY = 'wf-quality-v1';
+let saved = null, deviceId = '';
+const WEAK_GPU = /Intel\(R\) (UHD|HD) Graphics|Intel.*(UHD|HD) Graphics|Mali|Adreno|PowerVR|SwiftShader|llvmpipe|Basic Render|Radeon\(TM\) (R\d|Vega \d)/i;
+async function presetTier() {
+  if (FIXED_SCALE || (DEBUG && new URLSearchParams(location.search).has('full'))) return;
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpu = (ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '';
+  deviceId = [gpu, innerWidth, innerHeight, devicePixelRatio, MOBILE ? 'm' : 'd'].join('|');
+  if (!(DEBUG && new URLSearchParams(location.search).has('nocache'))) {
+    try { const s = JSON.parse(localStorage.getItem(QUALITY_KEY) || 'null'); if (s && s.id === deviceId) saved = s; } catch {}
+  }
+  const target = saved ? saved.tier : WEAK_GPU.test(gpu) ? 0 : MOBILE ? 1 : 2;
+  while (tier > target) await lowerTier();
 }
 /* GPU timing. Where the browser exposes it (Chrome and Edge on desktop), the pacer reads how long the GPU really
    spends on each frame and steers the scale by that. Frame gaps also grow with main-thread work (loading, scrolling,
@@ -1269,52 +1322,46 @@ function gpuPoll() {
     gpuSum += ms; gpuN++;
   }
 }
-// aims the measured GPU time per frame at 85–100 % of the budget, ~0.5 s of frames per decision; pixel cost grows
-// with the square of the scale. Up to the full MAX_SCALE: the GPU's own timing needs no cap from the boot benchmark.
-function paceGpu(time) {
-  if (covered || time < 1.5) { gpuSum = gpuN = 0; return; }
-  if (gpuN < 30) return;
-  const ms = (gpuFrameMs = gpuSum / gpuN);
-  gpuSum = gpuN = 0;
+/* Resolution changes only while the view is at rest. A change in the middle of a scroll is what the eye catches
+   (the picture going soft and sharp again), so while anything moves the render scale stays exactly as it is. The
+   frames drawn meanwhile are measured (the GPU's own timing where the browser offers it, frame gaps elsewhere); when
+   the view next comes to rest, the scale is corrected once: down if the moving frames ran over budget, up if they
+   had room to spare (the boot benchmark runs while the page is still loading and can read low). */
+const MOTION_SAMPLES = 45; // frames of movement before a decision
+let gapSum = 0, gapN = 0, gapSlow = 0, lastRaise = -100, probeWait = 6;
+function correctScaleAtRest() {
+  if (FIXED_SCALE) return;
+  const time = clock.elapsedTime;
   let s = renderScale;
-  if (ms > FRAME_BUDGET) s *= clamp(Math.sqrt((FRAME_BUDGET * 0.92) / ms), 0.7, 0.96);
-  else if (ms < FRAME_BUDGET * 0.85 && time - lastScaleChange > 1.5) s *= Math.min(1.25, Math.sqrt((FRAME_BUDGET * 0.92) / ms));
+  if (gpuLive && gpuN >= MOTION_SAMPLES) {
+    const ms = (gpuFrameMs = gpuSum / gpuN);
+    if (ms > FRAME_BUDGET) s *= clamp(Math.sqrt((FRAME_BUDGET * 0.92) / ms), 0.75, 0.96);
+    else if (ms < FRAME_BUDGET * 0.8) s *= Math.min(1.2, Math.sqrt((FRAME_BUDGET * 0.92) / ms));
+  } else if (!gpuLive && gapN >= MOTION_SAMPLES) {
+    // without GPU timing only the frame gaps tell: over 10 % of them slower than ~52 fps means too many pixels; a
+    // long run without one means there may be room, probed one step at a time (twice as patiently after a probe
+    // that went one step too far)
+    if (gapSlow / gapN > 0.1) {
+      if (time - lastRaise < probeWait * 2) probeWait = Math.min(60, probeWait * 2);
+      s *= 0.88;
+    } else if (gapSlow === 0 && gapSum > probeWait) { s *= 1.1; lastRaise = time; }
+    else return;
+  } else return;
+  gpuSum = gpuN = 0; gapSum = gapN = gapSlow = 0;
   s = clamp(s, MIN_SCALE, MAX_SCALE);
   if (Math.abs(s - renderScale) < renderScale * 0.03) return;
   setScale(s);
-  lastScaleChange = time; gpuSkip = gpuPending.length;
+  gpuSkip = gpuPending.length;
+  composer.render(); // the corrected still frame
+  // the next visit starts from the corrected scale
+  if (deviceId) try { localStorage.setItem(QUALITY_KEY, JSON.stringify({ id: deviceId, tier, scale: +s.toFixed(3) })); } catch {}
 }
-// frame-gap pacing: if frames run slower than ~52 fps for a moment, draw fewer pixels; after a few seconds of
-// smooth frames, go back up to what the benchmark found, then keep probing above it (the benchmark runs while the
-// page is still loading and reads low), waiting twice as long after each probe that turned out one step too many
-let frameEma = 1 / 60, slowFor = 0, fastFor = 0, warmup = 2, lastRaise = -10, probeWait = 3;
-function pace(raw, time) {
-  if (covered || raw > 0.25) return;
-  if (warmup > 0) { warmup -= raw; return; }
-  frameEma += (raw - frameEma) * 0.1;
-  if (frameEma > 1 / 52) { slowFor += raw; fastFor = 0; } else { fastFor += raw; slowFor = 0; }
-  if (slowFor > 0.5 && renderScale > MIN_SCALE) {
-    if (time - lastRaise < 3) { scaleCap = renderScale / 1.1; probeWait = Math.min(60, probeWait * 2); } // one too many
-    setScale(Math.max(MIN_SCALE, renderScale * 0.85));
-    slowFor = 0; frameEma = 1 / 60; warmup = 0.3;
-  } else if (fastFor > 4 && renderScale < scaleCap - 0.01) {
-    setScale(Math.min(scaleCap, renderScale * 1.1));
-    fastFor = 0; lastRaise = time; warmup = 0.3;
-  } else if (fastFor > probeWait && renderScale < MAX_SCALE - 0.01) {
-    scaleCap = Math.min(MAX_SCALE, renderScale * 1.1); setScale(scaleCap);
-    fastFor = 0; lastRaise = time; warmup = 0.3;
-  }
-}
-/* ------------------------------------------------------------------ still
-   While nothing moves (no scrolling, the pointer at rest, the intro over), the view is refined: the same frame is
-   drawn again at the screen's full resolution with the full-detail models, the camera jittered by a fraction of a
-   pixel each time, and 32 samples are averaged (about half a second to a second). A still image is then
-   anti-aliased and sharp on any GPU, whatever render scale the pacer needs while things move; after that nothing is
-   drawn until something moves again. Time-based motion (the oncoming traffic, the cab glow) pauses meanwhile. */
-const STILL_AFTER = 3; // identical frames in a row before refining
-const REFINE_SCALE = Math.min(NATIVE, MOBILE ? 1.5 : 2);
-let stillFrames = 0, refining = false, refined = false, liveScale = renderScale, liveAutoShadow = true;
-let _lastFov = 0, _lastP = -1, _stillP = 0, _stillTx = 0, _stillTy = 0;
+/* ------------------------------------------------------------------ at rest
+   While nothing moves (no scrolling, the pointer at rest, the intro over), the last frame stays on screen and
+   nothing is drawn: same picture, no GPU work. Time-based motion (the oncoming traffic, the cab glow) pauses
+   meanwhile and goes on with the next movement. */
+const STILL_AFTER = 3; // identical frames in a row before the view counts as at rest
+let stillFrames = 0, resting = false, _lastFov = 0, _lastP = -1, _restP = 0, _restTx = 0, _restTy = 0;
 const _lastView = new THREE.Matrix4();
 // true when this frame's view is exactly the last one and nothing is easing towards a new one
 function viewSettled() {
@@ -1322,38 +1369,15 @@ function viewSettled() {
   _lastView.copy(camera.matrixWorld); _lastFov = camera.fov; _lastP = pStory;
   return same && pTarget === pStory && !intro.active && intro.t >= 1 && intro.blink <= 0 && storyMotion === 0 && mouse.x === mouse.tx && mouse.y === mouse.ty;
 }
-function beginRefine() {
-  refining = true; refined = false;
-  _stillP = pTarget; _stillTx = mouse.tx; _stillTy = mouse.ty;
-  liveScale = renderScale;
-  fullDetail(true);
-  setScale(REFINE_SCALE);
-  fxaaPass.enabled = false; lensPass.uniforms.uSharp.value = 0; // the 32 samples are the anti-aliasing; nothing to scale up
-  liveAutoShadow = renderer.shadowMap.autoUpdate; renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true;
-  renderPass.enabled = false; stillPass.enabled = true; stillPass.accumulate = true; stillPass.accumulateIndex = -1;
-}
-function endRefine() {
-  refining = false; refined = false; stillFrames = 0;
-  stillPass.enabled = false; stillPass.accumulate = false; renderPass.enabled = true;
-  renderer.shadowMap.autoUpdate = liveAutoShadow; renderer.shadowMap.needsUpdate = true;
-  fullDetail(false);
-  setScale(liveScale);
-  // the pacers start over at the live scale: GPU queries in flight measured still frames, and so did frame gaps
-  gpuSkip = gpuPending.length; gpuSum = gpuN = 0; lastScaleChange = clock.elapsedTime; warmup = 0.3;
-}
 function frame() {
   raf = requestAnimationFrame(frame);
   if (covered) return;
   const raw = clock.getDelta();
-  if (refining) {
-    if (pTarget === _stillP && mouse.tx === _stillTx && mouse.ty === _stillTy) {
-      if (!refined) { composer.render(); refined = stillPass.accumulateIndex >= 32; }
-      return;
-    }
-    endRefine();
-  }
   if (timerExt) gpuPoll();
-  if (gpuLive) paceGpu(clock.elapsedTime); else pace(raw, clock.elapsedTime);
+  if (resting) {
+    if (pTarget === _restP && mouse.tx === _restTx && mouse.ty === _restTy) return;
+    resting = false; stillFrames = 0; gpuSkip = gpuPending.length;
+  } else if (raw < 0.25) { gapSum += raw; gapN++; if (raw > 1 / 52) gapSlow++; }
   // tier 0 refreshes the shadow map every other frame
   if (tier === 0) renderer.shadowMap.needsUpdate = (++frameNo & 1) === 0;
   const dt = Math.min(raw, 0.05);
@@ -1366,19 +1390,23 @@ function frame() {
   const q = gpuBegin();
   composer.render();
   gpuEnd(q);
-  if (viewSettled()) { if (++stillFrames >= STILL_AFTER) beginRefine(); } else stillFrames = 0;
+  if (viewSettled()) {
+    if (++stillFrames >= STILL_AFTER) {
+      resting = true; _restP = pTarget; _restTx = mouse.tx; _restTy = mouse.ty;
+      correctScaleAtRest();
+    }
+  } else stillFrames = 0;
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelAnimationFrame(raf); else { clock.getDelta(); frame(); } });
 addEventListener('resize', () => {
-  if (refining) endRefine();
+  resting = false; stillFrames = 0;
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight);
   lensPass.uniforms.uRes.value.set(innerWidth, innerHeight); syncScale();
   if (wet) wet.getRenderTarget().setSize(Math.round(innerWidth * 0.5 * Math.min(1, renderScale)), Math.round(innerHeight * 0.5 * Math.min(1, renderScale)));
 });
-// pointer parallax only on the top tier: elsewhere every move of the mouse would leave the sharp still frame for the
-// lower live render scale, and the picture would keep switching between the two while the visitor reads
-const parallax = () => !REDUCED && tier === 2;
+// pointer parallax, as in the design (the picture is the same at rest and in motion, so it can move freely)
+const parallax = () => !REDUCED;
 addEventListener('pointermove', (e) => { if (!parallax()) return; mouse.tx = (e.clientX / innerWidth - 0.5) * 2; mouse.ty = -(e.clientY / innerHeight - 0.5) * 2; }, { passive: true });
 
 /* ------------------------------------------------------------------ UI: loader, intro text, scroll, form */
@@ -1477,9 +1505,35 @@ function introText() {
 }
 
 /* ------------------------------------------------------------------ boot */
+// Everything the story will ever draw is drawn once behind the loader, small (a shader compile or an upload costs
+// the same at any size): every shader variant, every mesh, texture and shadow caster goes to the GPU here. Without
+// it, the first sight of a new part of the scene (the yard gate, the warehouse, the night chapter) paid for that in
+// the middle of a scroll: frames of 0.25–4 s on an Intel UHD 730.
+async function warmUp() {
+  const s = renderScale, sp = pStory, st = pTarget, it = intro.t, ia = intro.active;
+  setScale(0.25);
+  intro.active = false;
+  const draw = (p, t) => {
+    intro.t = t; pTarget = pStory = p; firstFrame = true; update(0.016, 1);
+    renderer.shadowMap.needsUpdate = true;
+    composer.render();
+  };
+  for (const t of [0, 0.35, 0.7]) draw(0, t); // the drive-in through the gate
+  for (let i = 0; i <= 100; i++) {
+    draw(i / 100, 1);
+    if (i % 10 === 9) await new Promise((r) => setTimeout(r, 0)); // the loader keeps animating
+  }
+  intro.t = it; intro.active = ia; pTarget = st; pStory = sp; firstFrame = true;
+  setScale(s);
+  composer.render();
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px); // all of it done on the GPU before the loader lifts
+}
 function loadImg(src) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; }); }
 const loaderFill = document.getElementById('loaderFill'), loaderPct = document.getElementById('loaderPct');
+const bootTimes = {}; let _bt = performance.now();
+const lap = (k) => { const n = performance.now(); bootTimes[k] = Math.round(n - _bt); _bt = n; };
 async function run() {
+  lap('script');
   const [color, mark] = await Promise.all([loadImg(ASSETS + 'logo-color.png'), loadImg(ASSETS + 'mark.png'), document.fonts?.ready]);
   const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
   const loader = new GLTFLoader().setDRACOLoader(draco);
@@ -1496,6 +1550,7 @@ async function run() {
     Promise.all(texReady),
     envReady,
   ]);
+  lap('download');
   draco.dispose();
   lodGltf = lodModel;
   assemble(gltf, tractorGltf, { color, mark });
@@ -1504,12 +1559,17 @@ async function run() {
   const skipIntro = REDUCED || scrollY > 40;
   if (skipIntro) intro.t = 1; else intro.active = true;
   update(0.016, 0);
+  await presetTier();
+  lap('assemble');
   // compile every shader before the loader lifts (in parallel where the browser supports it), so the first
   // seconds of the intro do not stutter
   await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+  lap('compile');
   await pickQuality();
+  lap('benchmark');
+  await warmUp();
+  lap('warmUp');
   firstFrame = true; update(0.016, 0);
-  await precompileLightStates();
   composer.render();
   document.getElementById('loader').classList.add('done');
   introText();
@@ -1533,5 +1593,5 @@ if (DEBUG) window.__wf = {
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
   snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
-  get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get still() { return refining ? (refined ? 'done' : 'refining ' + stillPass.accumulateIndex) : 'live'; }, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, fxaaPass, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
+  get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get still() { return resting ? 'rest' : 'live'; }, bootTimes, fullDetail: (on) => detailSwaps.forEach((d) => (d.mesh.geometry = on ? d.full : d.lite)), get swaps() { return detailSwaps.length; }, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };
