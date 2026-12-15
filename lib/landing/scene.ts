@@ -1,8 +1,9 @@
 // @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
 // the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
 // the apply form moved to its own page (/apply), allocation-free hot paths, one combined finishing pass, a light
-// set that never changes (no shader compiles mid-scroll), a warm-up of the whole story behind the loader, and one
-// render resolution per device that never changes while anything moves (see "quality").
+// set that never changes (no shader compiles mid-scroll), a warm-up of the whole story behind the loader, one
+// render resolution per device that never changes while anything moves (see "quality"), and temporal
+// anti-aliasing with motion vectors for the moving parts (no stair-stepped edges, at rest or in motion).
 import * as THREE from 'three';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -13,6 +14,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
@@ -58,7 +60,8 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPrefer
 const NATIVE = Math.min(devicePixelRatio || 1, 2);
 const MAX_SCALE = Math.min(devicePixelRatio || 1, MOBILE ? 1.4 : 1.75);
 // the floor: below it the picture reads as pixelated, whatever the frame rate (a phone's CSS pixel is already small)
-const MIN_SCALE = MOBILE ? 0.8 : 0.6;
+// (with TAA, below; edges stay smooth at 0.55, where FXAA alone needed 0.6 and still showed stair-steps)
+const MIN_SCALE = MOBILE ? 0.8 : DEBUG && new URLSearchParams(location.search).get('taa') === '0' ? 0.6 : 0.55;
 let renderScale = MAX_SCALE;
 renderer.setPixelRatio(NATIVE);
 renderer.setSize(innerWidth, innerHeight, false);
@@ -73,9 +76,212 @@ const camera = new THREE.PerspectiveCamera(MOBILE ? 50 : 36, innerWidth / innerH
 camera.position.set(150, 24, 26);
 
 // the composer's targets (the 3D scene) use the render scale; its last pass draws to the full-resolution canvas
+// Edges: temporal anti-aliasing (TAA). Each frame the scene is drawn shifted by a different fraction of a pixel and
+// blended with the frames before it, moved to where the camera now sees them (from the depth buffer). Edges get the
+// coverage of 16 samples per pixel, at rest and while scrolling, for one pass at the render scale (~1 ms on an Intel
+// UHD 730). FXAA alone only guessed edges from finished pixels and, on a scene drawn below screen resolution and
+// scaled up, left stair-steps on the truck outlines; 4x multisampling cost ~20 fps on that GPU and still left some.
+// What the history cannot follow (the moving truck, lights switching) is limited to the colours around each pixel in
+// the new frame, so it does not leave trails. ?debug&taa=0 draws without it.
+const QS = new URLSearchParams(location.search);
+const TAA = !(DEBUG && QS.get('taa') === '0');
 const composer = new EffectComposer(renderer);
 composer.setPixelRatio(renderScale);
-const renderPass = new RenderPass(scene, camera);
+const HALTON = Array.from({ length: 16 }, (_, i) => {
+  const h = (n, b) => { let f = 1, r = 0; for (n += 1; n > 0; n = Math.floor(n / b)) { f /= b; r += f * (n % b); } return r; };
+  return [h(i, 2) - 0.5, h(i, 3) - 0.5];
+});
+class TaaPass extends Pass {
+  constructor() {
+    super();
+    const rt = (depth) => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: depth, depthTexture: depth ? new THREE.DepthTexture(1, 1) : null });
+    this.vp = new THREE.Matrix4(); this.prevVP = new THREE.Matrix4(); this.invVP = new THREE.Matrix4();
+    this.cur = rt(true);
+    this.hist = [rt(false), rt(false)];
+    // Screen motion of what moves by itself (the driving truck, the forklift, the pallets): each moving group is drawn
+    // again as one merged shape into this target, against the scene's own depth, so the history follows it too, not
+    // only the camera. (Drawing every moving part on its own, ~210 of them for the truck, cost ~9 fps.)
+    this.vel = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: true, depthTexture: this.cur.depthTexture });
+    this.prev = new WeakMap(); // object → its placement on the last frame
+    this.moved = new Set(); this.movedList = []; this.roots = new Set(); this.proxies = new Map();
+    this.velScene = new THREE.Scene(); this.velScene.matrixWorldAutoUpdate = false;
+    this.velMat = new THREE.ShaderMaterial({
+      uniforms: { uCurVP: { value: null }, uPrevVP: { value: null }, uPrevModel: { value: new THREE.Matrix4() } },
+      vertexShader: `uniform mat4 uCurVP; uniform mat4 uPrevVP; uniform mat4 uPrevModel; varying vec4 vCur; varying vec4 vPrev;
+        void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          vCur = uCurVP * modelMatrix * vec4(position, 1.0); vPrev = uPrevVP * uPrevModel * vec4(position, 1.0); }`,
+      fragmentShader: `varying vec4 vCur; varying vec4 vPrev;
+        void main(){ gl_FragColor = vec4((vCur.xy / vCur.w - vPrev.xy / vPrev.w) * 0.5, 0.0, 1.0); }`,
+      depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1, side: THREE.DoubleSide,
+    });
+    this.clearCol = new THREE.Color();
+    this.known = new Set(); this.learn = true; this.sweep = 0;
+    this.idx = 0; this.read = 0; this.reset = true;
+    this.texel = new THREE.Vector2();
+    const vert = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+    this.resolve = new FullScreenQuad(new THREE.ShaderMaterial({
+      uniforms: {
+        tCur: { value: this.cur.texture }, tDepth: { value: this.cur.depthTexture }, tHist: { value: null },
+        tVel: { value: this.vel.texture }, uHasVel: { value: 0 },
+        uInvVP: { value: this.invVP }, uPrevVP: { value: this.prevVP }, uTexel: { value: this.texel }, uAlpha: { value: 1 },
+      },
+      vertexShader: vert,
+      fragmentShader: `uniform sampler2D tCur; uniform sampler2D tDepth; uniform sampler2D tHist; uniform sampler2D tVel; uniform float uHasVel;
+        uniform mat4 uInvVP; uniform mat4 uPrevVP; uniform vec2 uTexel; uniform float uAlpha;
+        varying vec2 vUv;
+        // HDR compressed into 0..1 (reversibly) so bright lights do not dominate the blend and the clamp
+        vec3 squash(vec3 c){ return c / (1.0 + max(c.r, max(c.g, c.b))); }
+        vec3 unsquash(vec3 c){ return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); }
+        vec3 ycocg(vec3 c){ return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); }
+        vec3 rgb(vec3 c){ return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+        // history with a Catmull-Rom filter (five bilinear reads), so it stays sharp as it moves
+        vec3 history(vec2 uv){
+          vec2 pos = uv / uTexel, t1 = floor(pos - 0.5) + 0.5, f = pos - t1;
+          vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+          vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+          vec2 w12 = w1 + w2, t12 = (t1 + w2 / w12) * uTexel, t0 = (t1 - 1.0) * uTexel, t3 = (t1 + 2.0) * uTexel;
+          vec3 s = texture2D(tHist, vec2(t12.x, t0.y)).rgb * (w12.x * w0.y) + texture2D(tHist, vec2(t0.x, t12.y)).rgb * (w0.x * w12.y)
+                 + texture2D(tHist, t12).rgb * (w12.x * w12.y) + texture2D(tHist, vec2(t3.x, t12.y)).rgb * (w3.x * w12.y)
+                 + texture2D(tHist, vec2(t12.x, t3.y)).rgb * (w12.x * w3.y);
+          return max(s / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
+        }
+        vec3 mn, mx; float dmin; vec2 duv;
+        void tap(vec2 o){
+          vec2 uv = vUv + o * uTexel;
+          vec3 s = ycocg(squash(texture2D(tCur, uv).rgb)); mn = min(mn, s); mx = max(mx, s);
+          float d = texture2D(tDepth, uv).r; if (d < dmin) { dmin = d; duv = uv; }
+        }
+        void main(){
+          vec3 cur = squash(texture2D(tCur, vUv).rgb);
+          if (uAlpha >= 1.0) { gl_FragColor = vec4(unsquash(cur), 1.0); return; }
+          // the four direct neighbours: half the reads of the full 3x3, nearly the same clamp
+          mn = mx = ycocg(cur); dmin = texture2D(tDepth, vUv).r; duv = vUv;
+          tap(vec2(0.0, -1.0)); tap(vec2(-1.0, 0.0)); tap(vec2(1.0, 0.0)); tap(vec2(0.0, 1.0));
+          // where this pixel's nearest surface was on the last frame's screen
+          vec4 wp = uInvVP * vec4(duv * 2.0 - 1.0, dmin * 2.0 - 1.0, 1.0); wp /= wp.w;
+          vec4 pp = uPrevVP * wp;
+          vec2 prev = pp.xy / pp.w * 0.5 + 0.5 + (vUv - duv);
+          float a = uAlpha;
+          if (uHasVel > 0.0) { vec4 mv = texture2D(tVel, duv); if (mv.a > 0.5) prev = vUv - mv.xy; else if (pp.w <= 0.0) a = 1.0; }
+          else if (pp.w <= 0.0) a = 1.0;
+          if (any(lessThan(prev, vec2(0.0))) || any(greaterThan(prev, vec2(1.0)))) a = 1.0;
+          vec3 h = ycocg(squash(history(prev)));
+          // clip the history towards the new frame's neighbourhood
+          vec3 c = 0.5 * (mx + mn), e = 0.5 * (mx - mn) + 1e-4, v = h - c, r = abs(v / e);
+          float m = max(r.x, max(r.y, r.z));
+          if (m > 1.0) h = c + v / m;
+          gl_FragColor = vec4(unsquash(mix(rgb(h), cur, a)), 1.0);
+        }`,
+      depthTest: false, depthWrite: false, toneMapped: false,
+    }));
+    this.copy = new FullScreenQuad(new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: null } },
+      vertexShader: vert,
+      fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tDiffuse, vUv); }',
+      depthTest: false, depthWrite: false, toneMapped: false,
+    }));
+  }
+  // one shape for a moving group, in the group's own space (built once, the first time the group moves: behind the
+  // loader, in the warm-up). Groups that would be most of the scene are left to the camera's reprojection.
+  proxy(root) {
+    if (this.proxies.has(root)) return this.proxies.get(root);
+    const parts = []; let nv = 0, ni = 0;
+    root.traverseVisible((o) => {
+      const p = o.isMesh && !o.isInstancedMesh && o.geometry && o.geometry.attributes.position;
+      if (!p) return;
+      parts.push(o); nv += p.count; ni += o.geometry.index ? o.geometry.index.count : p.count;
+    });
+    let mesh = null;
+    if (parts.length && parts.length <= 600 && nv <= 1500000) {
+      const inv = root.matrixWorld.clone().invert(), rel = new THREE.Matrix4(), v = new THREE.Vector3();
+      const pos = new Float32Array(nv * 3), idx = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+      let vo = 0, io = 0;
+      for (const o of parts) {
+        rel.multiplyMatrices(inv, o.matrixWorld);
+        const g = o.geometry, p = g.attributes.position;
+        for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).applyMatrix4(rel); pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z; }
+        if (g.index) for (let i = 0; i < g.index.count; i++) idx[io++] = g.index.getX(i) + vo;
+        else for (let i = 0; i < p.count; i++) idx[io++] = vo + i;
+        vo += p.count;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); geo.setIndex(new THREE.BufferAttribute(idx, 1));
+      geo.computeBoundingSphere();
+      const mat = this.velMat.clone();
+      mat.uniforms.uCurVP.value = this.vp; mat.uniforms.uPrevVP.value = this.prevVP;
+      mesh = new THREE.Mesh(geo, mat); mesh.matrixAutoUpdate = false;
+      this.velScene.add(mesh);
+    }
+    this.proxies.set(root, mesh);
+    return mesh;
+  }
+  setSize(w, h) {
+    // whole pixels: the composer passes the scaled size as is (1150.8), the GPU truncates it, and a texel size off
+    // by that fraction moved the history by up to a pixel each frame
+    w = Math.max(1, Math.floor(w)); h = Math.max(1, Math.floor(h));
+    this.cur.setSize(w, h); this.vel.setSize(w, h); this.hist[0].setSize(w, h); this.hist[1].setSize(w, h);
+    this.texel.set(1 / w, 1 / h); this.reset = true;
+  }
+  render(r, writeBuffer) {
+    camera.updateMatrixWorld();
+    this.vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const still = this.vp.equals(this.prevVP);
+    this.invVP.copy(this.vp).invert();
+    // this frame's sub-pixel shift, in the projection only (culling and the view stay the same)
+    const pm = camera.projectionMatrix.elements, e8 = pm[8], e9 = pm[9], j = HALTON[this.idx++ & 15];
+    pm[8] += (2 * j[0]) / this.cur.width; pm[9] += (2 * j[1]) / this.cur.height;
+    r.setRenderTarget(this.cur); r.clear(); r.render(scene, camera);
+    // what moved since the last frame (matrices are current after the render), grouped by the outermost moving parent
+    const prev = this.prev, moved = this.moved, list = this.movedList, roots = this.roots;
+    moved.clear(); list.length = 0; roots.clear();
+    const check = (o) => {
+      if (o === scene) return;
+      let pm = prev.get(o);
+      if (!pm) { prev.set(o, o.matrixWorld.clone()); return; }
+      if (pm.equals(o.matrixWorld)) return;
+      moved.add(o); list.push(o); this.known.add(o);
+      if (o.isMesh && !o.isInstancedMesh) {
+        let r = o;
+        while (r.parent && (moved.has(r.parent) || (this.known.has(r.parent) && !prev.get(r.parent).equals(r.parent.matrixWorld)))) r = r.parent;
+        roots.add(r);
+      }
+    };
+    // the whole scene now and then (and while the boot learns what moves); otherwise only what has ever moved, in
+    // scene order (parents first)
+    if (this.learn || (++this.sweep % 30) === 0) scene.traverseVisible(check);
+    else for (const o of this.known) if (o.visible) check(o);
+    let any = false;
+    for (const m of this.proxies.values()) if (m) m.visible = false;
+    for (const root of roots) {
+      const m = this.proxy(root);
+      if (!m) continue;
+      m.visible = true; any = true;
+      m.matrixWorld.copy(root.matrixWorld); m.material.uniforms.uPrevModel.value.copy(prev.get(root));
+    }
+    const u = this.resolve.material.uniforms;
+    u.uHasVel.value = any && !this.reset ? 1 : 0;
+    if (u.uHasVel.value) {
+      const ac = r.autoClear;
+      r.getClearColor(this.clearCol); const ca = r.getClearAlpha();
+      r.autoClear = false; r.setRenderTarget(this.vel); r.setClearColor(0x000000, 0); r.clear(true, false, false);
+      r.render(this.velScene, camera);
+      r.autoClear = ac; r.setClearColor(this.clearCol, ca);
+    }
+    for (const o of list) prev.get(o).copy(o.matrixWorld); // the others have not moved
+    pm[8] = e8; pm[9] = e9;
+    const out = this.hist[this.read ^ 1];
+    u.tHist.value = this.hist[this.read].texture;
+    // at rest the running mean of the 16 shifts; in motion more weight to the new frame
+    u.uAlpha.value = this.reset ? 1 : still ? 1 / 16 : 0.12;
+    r.setRenderTarget(out); this.resolve.render(r);
+    this.copy.material.uniforms.tDiffuse.value = out.texture;
+    r.setRenderTarget(writeBuffer); this.copy.render(r);
+    this.read ^= 1; this.prevVP.copy(this.vp); this.reset = false;
+  }
+}
+const renderPass = TAA ? new TaaPass() : new RenderPass(scene, camera);
+// a new start for the history (after the boot benchmarks, which draw unrelated views)
+const taaReset = () => { if (TAA) renderPass.reset = true; };
 composer.addPass(renderPass);
 // bloom only on real light sources (HDR values well above white), not on lit paint or concrete
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.27, 0.32, 1.6);
@@ -174,7 +380,7 @@ function syncScale() {
   lensPass.uniforms.uTexel.value.set(1 / w, 1 / h);
   lensPass.uniforms.uSharp.value = ratio < 0.98 ? 1 : 0; // bicubic scale-up only when scaling up
   aaPass.uniforms.uTexel.value.set(1 / w, 1 / h);
-  aaPass.uniforms.uAA.value = ratio < 1.15 ? 1 : 0; // no FXAA when the scene is supersampled
+  aaPass.uniforms.uAA.value = !TAA && ratio < 1.15 ? 1 : 0; // FXAA only without TAA, below 1.15x supersampling
   aaPass.uniforms.uSharp.value = ratio >= 0.98 ? 0 : clamp((1.15 - ratio) / 0.6, 0.05, 1);
   if (starMat) starMat.size = (2.2 * renderScale) / NATIVE;
 }
@@ -1236,7 +1442,7 @@ function gpuMs(shots = BENCH_SHOTS) {
     const ms = (performance.now() - t0) / 2;
     worst = Math.max(worst, ms); sum += ms;
   }
-  pStory = sp; pTarget = st; firstFrame = sf;
+  pStory = sp; pTarget = st; firstFrame = sf; taaReset();
   return Math.max(sum / shots.length, worst / 1.12);
 }
 // the largest render scale whose frame fits the budget, from two timings (time ≈ fixed + per-pixel · scale²)
@@ -1352,7 +1558,8 @@ function correctScaleAtRest() {
   if (Math.abs(s - renderScale) < renderScale * 0.03) return;
   setScale(s);
   gpuSkip = gpuPending.length;
-  composer.render(); // the corrected still frame
+  if (TAA) { resting = false; stillFrames = 0; } // draw on until the new resolution has settled again
+  else composer.render(); // the corrected still frame
   // the next visit starts from the corrected scale
   if (deviceId) try { localStorage.setItem(QUALITY_KEY, JSON.stringify({ id: deviceId, tier, scale: +s.toFixed(3) })); } catch {}
 }
@@ -1360,7 +1567,8 @@ function correctScaleAtRest() {
    While nothing moves (no scrolling, the pointer at rest, the intro over), the last frame stays on screen and
    nothing is drawn: same picture, no GPU work. Time-based motion (the oncoming traffic, the cab glow) pauses
    meanwhile and goes on with the next movement. */
-const STILL_AFTER = 3; // identical frames in a row before the view counts as at rest
+// identical frames in a row before the view counts as at rest: with TAA, until the 16 shifts have all been blended in
+const STILL_AFTER = TAA ? 24 : 3;
 let stillFrames = 0, resting = false, _lastFov = 0, _lastP = -1, _restP = 0, _restTx = 0, _restTy = 0;
 const _lastView = new THREE.Matrix4();
 // true when this frame's view is exactly the last one and nothing is easing towards a new one
@@ -1518,13 +1726,16 @@ async function warmUp() {
     renderer.shadowMap.needsUpdate = true;
     composer.render();
   };
-  for (const t of [0, 0.35, 0.7]) draw(0, t); // the drive-in through the gate
+  // each view twice, the second a small step on, as a scroll moves it: TAA learns here what moves and builds its
+  // motion shapes (built mid-scroll, the truck's cost a 0.5 s frame)
+  for (const t of [0, 0.35, 0.7]) { draw(0, t); draw(0, t + 0.01); } // the drive-in through the gate
   for (let i = 0; i <= 100; i++) {
-    draw(i / 100, 1);
+    draw(i / 100, 1); draw(i / 100 + 0.002, 1);
     if (i % 10 === 9) await new Promise((r) => setTimeout(r, 0)); // the loader keeps animating
   }
   intro.t = it; intro.active = ia; pTarget = st; pStory = sp; firstFrame = true;
-  setScale(s);
+  setScale(s); taaReset();
+  if (TAA) renderPass.learn = false;
   composer.render();
   gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px); // all of it done on the GPU before the loader lifts
 }
@@ -1590,8 +1801,11 @@ export function boot() {
 }
 
 if (DEBUG) window.__wf = {
+  taa: renderPass,
+  // n frames of a scroll at a steady speed (dp of the story a frame), for pictures in motion
+  motion: (p0, dp, n) => { intro.t = 1; intro.active = false; for (let i = 0; i < n; i++) { pTarget = pStory = p0 + dp * i; update(1 / 60, i / 60); composer.render(); } },
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },
   // render one story point synchronously (works while the tab is throttled in the background)
-  snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
+  snap: (p, it = 1) => { intro.t = it; intro.active = false; pTarget = pStory = p; firstFrame = true; update(0.016, 1); firstFrame = true; update(0.016, 1); for (let i = 0; i < (TAA ? STILL_AFTER : 1); i++) composer.render(); return { cam: camera.position.toArray().map((v) => +v.toFixed(1)), K: rig.K.toArray().map((v) => +v.toFixed(1)), calls: renderer.info.render.calls }; },
   get p() { return pStory; }, get dpr() { return renderScale; }, NATIVE, get still() { return resting ? 'rest' : 'live'; }, bootTimes, fullDetail: (on) => detailSwaps.forEach((d) => (d.mesh.geometry = on ? d.full : d.lite)), get swaps() { return detailSwaps.length; }, get gpuTimer() { return gpuLive; }, get gpuFrameMs() { return gpuFrameMs; }, get tier() { return tier; }, get scaleCap() { return scaleCap; }, gpuMs, setScale, S, renderer, camera, scene, intro, rig: () => rig, SHOTS, bloom, MAT, wet, lensPass, THREE,
 };
