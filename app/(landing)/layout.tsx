@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: 'Wildfire Express — Run the roads that pay like fire · OTR Dry Van · 48 States',
   description:
-    'Wildfire Express is hiring CDL-A drivers: owner operators at $2.08–$4.00 per mile settled weekly, company drivers up to $0.70 per mile, and lease partners. OTR dry van across 48 states. Apply in 90 seconds.',
+    'Wildfire Express is hiring CDL-A drivers: owner operators at $2.80–$4.00 per mile settled weekly, company drivers up to $0.70 per mile, and lease partners. OTR dry van across 48 states. Apply in 90 seconds.',
   alternates: { canonical: '/' },
   icons: { icon: '/assets/3d/favicon.png', apple: '/assets/apple-touch-icon.png' },
   openGraph: {
@@ -27,13 +27,20 @@ export const viewport: Viewport = {
   themeColor: '#030a1f',
 };
 
+const SCENE_FILES = [
+  'tractor.glb', 'wildfire.glb', 'tractor-lod.glb', 'env/rooftop_night_1k.hdr',
+  'draco/draco_wasm_wrapper.js', 'draco/draco_decoder.wasm',
+  ...['steel', 'concrete', 'asphalt'].flatMap((k) => ['color', 'normal', 'orm'].map((m) => `tex/${k}_${m}.webp`)),
+];
+
 export default function LandingLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={fontVars} suppressHydrationWarning>
       <head>
-        {/* the scene's two models: start downloading with the HTML instead of after the JS has loaded */}
-        <link rel="preload" href="/assets/3d/tractor.glb" as="fetch" crossOrigin="anonymous" />
-        <link rel="preload" href="/assets/3d/wildfire.glb" as="fetch" crossOrigin="anonymous" />
+        {/* everything the scene loads before the loader lifts: downloading with the HTML instead of after the JS */}
+        {SCENE_FILES.map((f) => (
+          <link key={f} rel="preload" href={`/assets/3d/${f}`} as="fetch" crossOrigin="anonymous" />
+        ))}
       </head>
       <body>{children}</body>
     </html>

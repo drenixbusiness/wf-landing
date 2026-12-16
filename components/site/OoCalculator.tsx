@@ -5,7 +5,7 @@ import { useId, useState } from 'react';
 // Owner-operator pay calculator: rate per mile × miles, and on request the fuel bill
 // (miles ÷ MPG × price per gallon) taken off the total.
 
-const RATE = { min: 2.08, max: 4, step: 0.01, value: 3.2 };
+const RATE = { min: 2.8, max: 4, step: 0.01, value: 3.2 };
 const MILES = { min: 1000, max: 6000, step: 50, value: 3000 };
 const FUEL = { min: 4, max: 9, step: 0.01, value: 4.5 };
 const MPG = { min: 5, max: 9, step: 0.1, value: 6.5 };

@@ -56,7 +56,7 @@ export default function Home() {
               <p className="rule-title">Owner operators</p>
               <p className="huge fire-num">$4.00</p>
               <h2 className="display-sans">per mile, the top of our owner-operator rates.</h2>
-              <p className="lead">Loads pay $2.08 to $4.00 per mile. No forced dispatch, no hidden fees, settlement statements you can actually read.</p>
+              <p className="lead">Loads pay $2.80 to $4.00 per mile. No forced dispatch, no hidden fees, settlement statements you can actually read.</p>
               <Link className="textlink" href="/owner-operators#calculator">Run your numbers <span aria-hidden="true">→</span></Link>
             </div>
           </section>

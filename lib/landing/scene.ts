@@ -1,7 +1,7 @@
 // @ts-nocheck — the wildfire-3d design's scene engine (js/app.js), kept line-for-line close to the original so
 // the home page renders exactly like the design. Changes: npm imports instead of CDN globals, asset paths,
 // the apply form moved to its own page (/apply), allocation-free hot paths, one combined finishing pass, a light
-// set that never changes (no shader compiles mid-scroll), a warm-up of the whole story behind the loader, one
+// set that never changes (no shader compiles mid-scroll), a warm-up of the whole story while the intro plays, one
 // render resolution per device that never changes while anything moves (see "quality"), and temporal
 // anti-aliasing with motion vectors for the moving parts (no stair-stepped edges, at rest or in motion).
 import * as THREE from 'three';
@@ -115,7 +115,7 @@ class TaaPass extends Pass {
       depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1, side: THREE.DoubleSide,
     });
     this.clearCol = new THREE.Color();
-    this.known = new Set(); this.learn = true; this.sweep = 0;
+    this.known = new Set(); this.sweep = 0; this.jobs = new Map();
     this.idx = 0; this.read = 0; this.reset = true;
     this.texel = new THREE.Vector2();
     const vert = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
@@ -183,8 +183,9 @@ class TaaPass extends Pass {
   }
   // one shape for a moving group, in the group's own space (built once, the first time the group moves: behind the
   // loader, in the warm-up). Groups that would be most of the scene are left to the camera's reprojection.
-  proxy(root) {
-    if (this.proxies.has(root)) return this.proxies.get(root);
+  // built a part at a time, within ~2 ms a frame (built at once, the truck's cost a 0.5 s frame mid-scroll); until it
+  // is ready the group is left to the camera's reprojection and the history clamp
+  *buildProxy(root) {
     const parts = []; let nv = 0, ni = 0;
     root.traverseVisible((o) => {
       const p = o.isMesh && !o.isInstancedMesh && o.geometry && o.geometry.attributes.position;
@@ -193,13 +194,18 @@ class TaaPass extends Pass {
     });
     let mesh = null;
     if (parts.length && parts.length <= 600 && nv <= 1500000) {
-      const inv = root.matrixWorld.clone().invert(), rel = new THREE.Matrix4(), v = new THREE.Vector3();
+      // each part's place in the group, all taken now (the group moves while the shape is built)
+      const inv = root.matrixWorld.clone().invert(), v = new THREE.Vector3();
+      const rels = parts.map((o) => new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld));
       const pos = new Float32Array(nv * 3), idx = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
       let vo = 0, io = 0;
-      for (const o of parts) {
-        rel.multiplyMatrices(inv, o.matrixWorld);
-        const g = o.geometry, p = g.attributes.position;
-        for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).applyMatrix4(rel); pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z; }
+      for (let k = 0; k < parts.length; k++) {
+        yield;
+        const rel = rels[k], g = parts[k].geometry, p = g.attributes.position;
+        for (let i = 0; i < p.count; i++) {
+          v.fromBufferAttribute(p, i).applyMatrix4(rel); pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
+          if ((i & 16383) === 16383) yield;
+        }
         if (g.index) for (let i = 0; i < g.index.count; i++) idx[io++] = g.index.getX(i) + vo;
         else for (let i = 0; i < p.count; i++) idx[io++] = vo + i;
         vo += p.count;
@@ -213,7 +219,6 @@ class TaaPass extends Pass {
       this.velScene.add(mesh);
     }
     this.proxies.set(root, mesh);
-    return mesh;
   }
   setSize(w, h) {
     // whole pixels: the composer passes the scaled size as is (1150.8), the GPU truncates it, and a texel size off
@@ -246,17 +251,24 @@ class TaaPass extends Pass {
         roots.add(r);
       }
     };
-    // the whole scene now and then (and while the boot learns what moves); otherwise only what has ever moved, in
-    // scene order (parents first)
-    if (this.learn || (++this.sweep % 30) === 0) scene.traverseVisible(check);
+    // the whole scene every 30th frame (and the first); otherwise only what has ever moved
+    if ((this.sweep++ % 30) === 0) scene.traverseVisible(check);
     else for (const o of this.known) if (o.visible) check(o);
     let any = false;
     for (const m of this.proxies.values()) if (m) m.visible = false;
     for (const root of roots) {
-      const m = this.proxy(root);
+      const m = this.proxies.get(root);
+      if (m === undefined) { if (!this.jobs.has(root)) this.jobs.set(root, this.buildProxy(root)); continue; }
       if (!m) continue;
       m.visible = true; any = true;
       m.matrixWorld.copy(root.matrixWorld); m.material.uniforms.uPrevModel.value.copy(prev.get(root));
+    }
+    if (this.jobs.size) {
+      const t0 = performance.now();
+      for (const [root, job] of this.jobs) {
+        while (performance.now() - t0 < 2) if (job.next().done) { this.jobs.delete(root); break; }
+        if (performance.now() - t0 >= 2) break;
+      }
     }
     const u = this.resolve.material.uniforms;
     u.uHasVel.value = any && !this.reset ? 1 : 0;
@@ -492,10 +504,20 @@ const doorTex = canvasTex(256, 256, (g, w, h) => {
 /* ------------------------------------------------------------------ scanned PBR sets (ambientCG, CC0) */
 const texReady = [];
 const texLoader = new THREE.TextureLoader();
+// decoded off the main thread while downloading (as an <img>, each 1k image was decoded at its upload: ~100 ms apiece
+// of the loader); flipped and colour-managed at decode exactly as WebGL would have done at upload
+const HAS_BITMAP = typeof createImageBitmap === 'function';
+const bitmapLoaders = HAS_BITMAP && [false, true].map((srgb) => new THREE.ImageBitmapLoader().setOptions({
+  imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: srgb ? 'default' : 'none',
+}));
 function tex(url, srgb) {
   let done;
   texReady.push(new Promise((res) => { done = res; setTimeout(res, 15000); }));
-  const t = texLoader.load(url, () => done(), undefined, () => done());
+  let t;
+  if (HAS_BITMAP) {
+    t = new THREE.Texture(); t.flipY = false;
+    bitmapLoaders[srgb ? 1 : 0].load(url, (bmp) => { t.image = bmp; t.needsUpdate = true; done(); }, undefined, () => done());
+  } else t = texLoader.load(url, () => done(), undefined, () => done());
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   if (srgb) t.colorSpace = THREE.SRGBColorSpace;
@@ -1472,10 +1494,16 @@ async function pickQuality() {
   // before the extras); a quick test on two shots each, the full five-shot fit only for the tier that stays (the
   // full fit on every tier made the loader wait ~16 s on an Intel UHD 730)
   if (saved) { setScale(scaleCap = clamp(saved.scale, MIN_SCALE, MAX_SCALE)); return; }
+  // the GPUs named in WEAK_GPU always ended the fit at the floor; the fit itself held the loader ~7 s on an Intel UHD
+  // 730 (every first draw of a shader is slow there). They start at the floor; the pacer raises the scale at rest
+  // if the GPU timing shows room.
+  if (weakGpu) { setScale(scaleCap = MIN_SCALE); return; }
   setScale(Math.min(1, MAX_SCALE));
+  // the timed shots draw the whole story: every shader first, in parallel (else each compiles at its first draw)
+  await compileAsyncFor(SCENE_TARGET(), scene, scene);
   while (tier > 0 && gpuMs(HEAVY_SHOTS) > FRAME_BUDGET * 1.1) {
     await lowerTier();
-    await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
+    await compileAsyncFor(SCENE_TARGET(), scene, scene);
   }
   scaleCap = clamp(fitScale(), MIN_SCALE, MAX_SCALE);
   setScale(scaleCap);
@@ -1487,7 +1515,7 @@ async function pickQuality() {
    same GPU, same window size) is reused, and integrated GPUs of the kind that never hold the richer tiers start at
    the simplest one. Any other GPU is measured from the richest tier down, as before. */
 const QUALITY_KEY = 'wf-quality-v1';
-let saved = null, deviceId = '';
+let saved = null, deviceId = '', weakGpu = false;
 const WEAK_GPU = /Intel\(R\) (UHD|HD) Graphics|Intel.*(UHD|HD) Graphics|Mali|Adreno|PowerVR|SwiftShader|llvmpipe|Basic Render|Radeon\(TM\) (R\d|Vega \d)/i;
 async function presetTier() {
   if (FIXED_SCALE || (DEBUG && new URLSearchParams(location.search).has('full'))) return;
@@ -1497,7 +1525,8 @@ async function presetTier() {
   if (!(DEBUG && new URLSearchParams(location.search).has('nocache'))) {
     try { const s = JSON.parse(localStorage.getItem(QUALITY_KEY) || 'null'); if (s && s.id === deviceId) saved = s; } catch {}
   }
-  const target = saved ? saved.tier : WEAK_GPU.test(gpu) ? 0 : MOBILE ? 1 : 2;
+  weakGpu = WEAK_GPU.test(gpu);
+  const target = saved ? saved.tier : weakGpu ? 0 : MOBILE ? 1 : 2;
   while (tier > target) await lowerTier();
 }
 /* GPU timing. Where the browser exposes it (Chrome and Edge on desktop), the pacer reads how long the GPU really
@@ -1713,31 +1742,93 @@ function introText() {
 }
 
 /* ------------------------------------------------------------------ boot */
-// Everything the story will ever draw is drawn once behind the loader, small (a shader compile or an upload costs
-// the same at any size): every shader variant, every mesh, texture and shadow caster goes to the GPU here. Without
-// it, the first sight of a new part of the scene (the yard gate, the warehouse, the night chapter) paid for that in
-// the middle of a scroll: frames of 0.25–4 s on an Intel UHD 730.
-async function warmUp() {
-  const s = renderScale, sp = pStory, st = pTarget, it = intro.t, ia = intro.active;
-  setScale(0.25);
-  intro.active = false;
-  const draw = (p, t) => {
-    intro.t = t; pTarget = pStory = p; firstFrame = true; update(0.016, 1);
-    renderer.shadowMap.needsUpdate = true;
-    composer.render();
-  };
-  // each view twice, the second a small step on, as a scroll moves it: TAA learns here what moves and builds its
-  // motion shapes (built mid-scroll, the truck's cost a 0.5 s frame)
-  for (const t of [0, 0.35, 0.7]) { draw(0, t); draw(0, t + 0.01); } // the drive-in through the gate
-  for (let i = 0; i <= 100; i++) {
-    draw(i / 100, 1); draw(i / 100 + 0.002, 1);
-    if (i % 10 === 9) await new Promise((r) => setTimeout(r, 0)); // the loader keeps animating
-  }
-  intro.t = it; intro.active = ia; pTarget = st; pStory = sp; firstFrame = true;
-  setScale(s); taaReset();
-  if (TAA) renderPass.learn = false;
-  composer.render();
-  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px); // all of it done on the GPU before the loader lifts
+// Everything the story will ever draw goes to the GPU once, right after the loader lifts, while the intro plays:
+// every shader (compiled in parallel where the browser can), then every mesh, texture and point cloud drawn once into
+// a tiny offscreen target with culling off, a few at a time within ~3 ms a frame. Without it the first sight of a part
+// of the scene (the yard gate, the warehouse, the night chapter) paid for that in the middle of a scroll: frames of
+// 0.25–4 s on an Intel UHD 730. Done behind the loader, as before, it held the loader 3–4 s; nothing in the scene
+// swaps shaders, meshes or visibility while it runs, so drawing each object once covers the whole story.
+let warmed = false;
+/* Shaders compile in parallel (KHR_parallel_shader_compile, on the browser's worker threads) only for the variant that
+   is then drawn: three.js picks tone mapping and colour space by the render target bound at compile time, and the scene
+   is drawn into the TAA (or composer) target, never to the screen. Compiled with no target bound, as before, every
+   shader was built twice: once in parallel for nothing, then again one by one at its first draw (~250 ms each on an
+   Intel UHD 730, ~5.5 s in all). Behind the loader: the shaders of what the first view sees and of the effect passes,
+   with the textures uploading meanwhile; the rest compiles after the loader lifts, still on the worker threads. */
+const _fr = new THREE.Frustum(), _m4 = new THREE.Matrix4();
+const SCENE_TARGET = () => (TAA ? renderPass.cur : composer.renderTarget1);
+function compileAsyncFor(target, root, lightsFrom = null) {
+  const prev = renderer.getRenderTarget();
+  renderer.setRenderTarget(target);
+  const ready = renderer.compileAsync(root, camera, lightsFrom).catch(() => {});
+  renderer.setRenderTarget(prev);
+  return ready;
+}
+// the effect passes' materials, each on a quad (the last pass draws to the screen); a pass draws its quad alone,
+// with no lights or fog, so it is compiled as its own scene. They depend on nothing the models bring: compiled from
+// the start, on the worker threads, while the files download.
+function compilePasses(target) {
+  const post = new THREE.Group(), screen = new THREE.Group(), quad = new THREE.PlaneGeometry(2, 2);
+  composer.passes.forEach((pass, i) => {
+    const mats = new Set();
+    for (const v of Object.values(pass)) {
+      if (v && v.isMaterial) mats.add(v);
+      else if (Array.isArray(v)) v.forEach((m) => m && m.isMaterial && mats.add(m));
+      else if (v && v.material && v.material.isMaterial && !v.isObject3D) mats.add(v.material); // FullScreenQuad
+    }
+    for (const m of mats) (i === composer.passes.length - 1 ? screen : post).add(new THREE.Mesh(quad, m));
+  });
+  return Promise.all([compileAsyncFor(target, post), compileAsyncFor(null, screen)]);
+}
+async function prepareGpu(target) {
+  // stand-ins for what the first view sees (same geometry, material and flags, so the same shader variant)
+  camera.updateMatrixWorld();
+  _fr.setFromProjectionMatrix(_m4.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  const first = new THREE.Group(), texs = new Set();
+  scene.traverseVisible((o) => {
+    if (!(o.isMesh || o.isPoints || o.isLine || o.isSprite) || !o.material) return;
+    if (o.frustumCulled && o.geometry && !_fr.intersectsObject(o)) return;
+    first.add(o.clone(false));
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) for (const v of Object.values(m)) if (v && v.isTexture && !v.isRenderTargetTexture) texs.add(v);
+  });
+  // (the effect passes again: a no-op for those compiled at the start, the lens pass's tier variant otherwise)
+  const ready = Promise.all([compileAsyncFor(target, first, scene), compilePasses(target)]);
+  for (const t of texs) renderer.initTexture(t);
+  await ready;
+}
+async function warmInBackground() {
+  await compileAsyncFor(SCENE_TARGET(), scene, scene);
+  const objs = [], lights = [];
+  scene.traverseVisible((o) => { if (o.isLight) lights.push(o); else if ((o.isMesh || o.isPoints || o.isLine || o.isSprite) && o.material) objs.push(o); });
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType });
+  const LAYER = 30;
+  let i = 0;
+  await new Promise((done) => {
+    const step = () => {
+      if (i >= objs.length) { done(); return; }
+      if (!covered && !document.hidden) {
+        const t0 = performance.now(), mask = camera.layers.mask, prev = renderer.getRenderTarget();
+        const au = renderer.shadowMap.autoUpdate, nu = renderer.shadowMap.needsUpdate;
+        renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = false;
+        for (const l of lights) l.layers.enable(LAYER); // the same lights as on screen, so the same shader variants
+        camera.layers.set(LAYER);
+        renderer.setRenderTarget(rt);
+        while (i < objs.length && performance.now() - t0 < 3) {
+          const o = objs[i++], fc = o.frustumCulled;
+          o.frustumCulled = false; o.layers.enable(LAYER);
+          renderer.render(scene, camera);
+          o.frustumCulled = fc; o.layers.disable(LAYER);
+        }
+        for (const l of lights) l.layers.disable(LAYER);
+        camera.layers.mask = mask; renderer.setRenderTarget(prev);
+        renderer.shadowMap.autoUpdate = au; renderer.shadowMap.needsUpdate = nu;
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  rt.dispose();
+  warmed = true; lap('warmed');
 }
 function loadImg(src) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; }); }
 const loaderFill = document.getElementById('loaderFill'), loaderPct = document.getElementById('loaderPct');
@@ -1746,6 +1837,7 @@ const lap = (k) => { const n = performance.now(); bootTimes[k] = Math.round(n - 
 async function run() {
   lap('script');
   const [color, mark] = await Promise.all([loadImg(ASSETS + 'logo-color.png'), loadImg(ASSETS + 'mark.png'), document.fonts?.ready]);
+  compilePasses(SCENE_TARGET());
   const draco = new DRACOLoader().setDecoderPath(ASSETS + 'draco/');
   const loader = new GLTFLoader().setDRACOLoader(draco);
   const prog = { a: [0, 1], b: [0, 1] };
@@ -1772,17 +1864,18 @@ async function run() {
   update(0.016, 0);
   await presetTier();
   lap('assemble');
-  // compile every shader before the loader lifts (in parallel where the browser supports it), so the first
-  // seconds of the intro do not stutter
-  await renderer.compileAsync(scene, camera).catch(() => renderer.compile(scene, camera));
-  lap('compile');
   await pickQuality();
   lap('benchmark');
-  await warmUp();
-  lap('warmUp');
-  firstFrame = true; update(0.016, 0);
+  // every shader, compiled for the target the scene is really drawn into, and every texture uploaded meanwhile
+  await prepareGpu(SCENE_TARGET());
+  lap('compile');
+  firstFrame = true; update(0.016, 0); taaReset();
   composer.render();
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _px);
+  lap('first');
   document.getElementById('loader').classList.add('done');
+  bootTimes.shownAt = Math.round(performance.now()); // since navigation start
+  warmInBackground();
   introText();
   if (skipIntro) gsap.set('.hero h1 .ch, .hero-tag, .hero-cta, .topbar, .scroll-cue', { opacity: 1, yPercent: 0, y: 0, rotate: 0 });
   clock.getDelta();
@@ -1801,7 +1894,7 @@ export function boot() {
 }
 
 if (DEBUG) window.__wf = {
-  taa: renderPass,
+  taa: renderPass, get warmed() { return warmed; },
   // n frames of a scroll at a steady speed (dp of the story a frame), for pictures in motion
   motion: (p0, dp, n) => { intro.t = 1; intro.active = false; for (let i = 0; i < n; i++) { pTarget = pStory = p0 + dp * i; update(1 / 60, i / 60); composer.render(); } },
   setP: (p) => { pTarget = pStory = p; intro.t = 1; },

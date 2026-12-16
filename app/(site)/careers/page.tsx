@@ -13,7 +13,7 @@ export const metadata: Metadata = {
 const ROLES = [
   {
     id: 'owner', roman: 'I.', title: 'Owner Operator', fig: '$4.00', cap: 'Up to, per mile · settled weekly',
-    text: 'Run your own tractor on our pre-booked dry van freight. Loads pay $2.08 to $4.00 a mile, you review every statement before payday, and decide which loads you take.',
+    text: 'Run your own tractor on our pre-booked dry van freight. Loads pay $2.80 to $4.00 a mile, you review every statement before payday, and decide which loads you take.',
     items: ['Class A CDL, any state · 2 years recent OTR', 'Fuel card day one, 30–50¢/gal average discount', 'Trailer interchange available', 'No forced dispatch, no-touch freight'],
     cta: { href: '/owner-operators', label: 'The full program' },
   },
